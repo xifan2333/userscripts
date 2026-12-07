@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.1
+// @version      3.3.2
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.1";
+  const FALLBACK_SCRIPT_VERSION = "3.3.2";
 
   function scriptVersion() {
     try {
@@ -338,9 +338,16 @@
       "M7 8H5v2h2v2h2v2h2v2h2v-2h2v-2h2v-2h2V8h-2v2h-2v2h-2v2h-2v-2H9v-2H7V8z",
   };
 
+  // B 站小电视图标：Dinkie Icons（MIT，github.com/atelier-anchor/dinkie-icons）的 bilibili，12x12 像素网格
+  // 网格不是 24，所以显示尺寸取 12 的倍数（12 / 24）才能保持像素对齐
+  ICON_PATHS.bilibili =
+    "M1 4H0v6h1Zm0 0h9V3H8V2H7v1H4V2H3v1H1Zm0 7h9v-1H1Zm2-3h1V6H3Zm4 0h1V6H7ZM2 2h1V1H2Zm8 8h1V4h-1ZM8 2h1V1H8Zm0 0";
+  const ICON_GRID = { bilibili: 12 };
+
   function icon(name, size = 16) {
     const d = ICON_PATHS[name] || "";
-    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path d="${d}"/></svg>`;
+    const grid = ICON_GRID[name] || 24;
+    return `<svg viewBox="0 0 ${grid} ${grid}" width="${size}" height="${size}" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path d="${d}"/></svg>`;
   }
 
   // select 下拉箭头（chevron-down，CSS mask 用，颜色跟随 currentColor）
@@ -1034,7 +1041,7 @@
     const fab = el("div", {
       class: "blh-fab pixel-raised pixel-tone-primary",
       title: "哔哩推流台",
-      html: icon("device-tv", 24),
+      html: icon("bilibili", 24),
       onclick: togglePanel,
     });
     fab.appendChild(fabDotEl);

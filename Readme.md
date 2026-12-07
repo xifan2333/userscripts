@@ -6,7 +6,7 @@
 
 | 名称 | 版本 | 描述 | 使用文档 | 安装地址 |
 |------|------|------|----------|----------|
-| B站推流码获取工具 | 3.3.1 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、在线观众与实时弹幕（可回复）、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
+| B站推流码获取工具 | 3.3.2 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、在线观众与实时弹幕（可回复）、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
 
 ## 安装方法
 
@@ -25,6 +25,7 @@
 - [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)：界面像素字体
 - [pixelcn](https://pixelcn.vercel.app)：界面像素风 CSS（Shadow DOM 内加载，不污染页面）
 - [Pixelarticons](https://pixelarticons.com)：界面像素图标（24×24 内联 SVG）
+- [Dinkie Icons](https://github.com/atelier-anchor/dinkie-icons)（MIT）：浮动按钮上的 B 站像素图标
 
 ## 许可证
 

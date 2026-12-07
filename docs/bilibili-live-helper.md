@@ -57,3 +57,4 @@
 - [Rsplwe/bili-live-hime](https://github.com/Rsplwe/bili-live-hime)：签名算法与接口参数
 - [bilibili-API-collect 文档镜像](https://sessionhu.github.io/bilibili-API-collect/)：接口字段说明（原仓库已停止维护并下架，这里引用的是镜像）
 - [qydysky/bili_danmu](https://github.com/qydysky/bili_danmu)：在线观众接口与弹幕协议参考
+- [Dinkie Icons](https://github.com/atelier-anchor/dinkie-icons)（MIT）：浮动按钮上的 B 站像素图标
