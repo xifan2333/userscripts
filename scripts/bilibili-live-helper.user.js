@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.0
+// @version      3.3.1
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.0";
+  const FALLBACK_SCRIPT_VERSION = "3.3.1";
 
   function scriptVersion() {
     try {
@@ -1341,17 +1341,48 @@
         list = (details, cb) => GM_cookie.list(details, cb);
       }
       if (!list) return resolve(fromDocument());
-      try {
-        list({ url: "https://www.bilibili.com" }, (items, error) => {
-          if (!error && items && items.length) {
-            resolve({ source: "GM_cookie", cookies: items.map((c) => ({ name: c.name, value: c.value })) });
-          } else {
-            resolve(fromDocument());
-          }
-        });
-      } catch (error) {
+      const cookieLog = LOG.scope("cookie");
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        cookieLog.warn("GM_cookie 超过 8 秒没有响应，可能在等待授权，回退 document.cookie");
+        settled = true;
         resolve(fromDocument());
-      }
+      }, 8000);
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      // 脚本猫要求 name 和 domain 不能同时为空，所以优先按 domain 查询，再退回 url 形式
+      const attempts = [{ domain: "bilibili.com" }, { domain: ".bilibili.com" }, { url: "https://www.bilibili.com" }];
+      const next = (i) => {
+        if (settled) return;
+        if (i >= attempts.length) return done(fromDocument());
+        try {
+          list(attempts[i], (items, error) => {
+            if (error) cookieLog.warn(`GM_cookie list 失败 ${JSON.stringify(attempts[i])}`, error);
+            if (!error && items && items.length) {
+              const seen = new Set();
+              const cookies = [];
+              items.forEach((c) => {
+                if (seen.has(c.name)) return;
+                seen.add(c.name);
+                cookies.push({ name: c.name, value: c.value });
+              });
+              cookieLog.info(`GM_cookie list 成功 ${JSON.stringify(attempts[i])} 返回 ${items.length} 条，去重后 ${cookies.length} 条`);
+              done({ source: "GM_cookie", cookies });
+            } else {
+              next(i + 1);
+            }
+          });
+        } catch (error) {
+          cookieLog.warn(`GM_cookie 调用异常 ${JSON.stringify(attempts[i])}`, error);
+          next(i + 1);
+        }
+      };
+      next(0);
     });
   }
 
@@ -1364,7 +1395,7 @@
     area.value = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     LOG.scope("cookie").info(`读取 Cookie 来源=${source} 共 ${cookies.length} 条`, { names: cookies.map((c) => c.name) });
     if (!cookies.length) info.textContent = "没有读到 Cookie，请确认已登录 B 站";
-    else if (source === "document.cookie") info.textContent = `共 ${cookies.length} 条 · document.cookie（读不到 HttpOnly，缺少 SESSDATA）`;
+    else if (source === "document.cookie") info.textContent = `共 ${cookies.length} 条 · document.cookie（读不到 HttpOnly，缺少 SESSDATA；请在脚本猫里允许 GM_cookie 访问 bilibili.com）`;
     else info.textContent = `共 ${cookies.length} 条 · GM_cookie`;
   }
 
