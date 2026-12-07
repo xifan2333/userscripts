@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.2
+// @version      3.3.3
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.2";
+  const FALLBACK_SCRIPT_VERSION = "3.3.3";
 
   function scriptVersion() {
     try {
@@ -777,13 +777,9 @@
     /* ---------- 二维码贪吃蛇边框 ---------- */
     .blh-qr-frame {
       position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
       box-sizing: border-box;
-      width: 232px;
-      height: 232px;
-      padding: 8px;
+      width: 264px;
+      height: 264px;
       margin: 8px auto;
       background: var(--muted);
       --snk: var(--primary);
@@ -791,26 +787,24 @@
     .blh-qr-frame[data-state=ok] { --snk: #22c55e; }
     .blh-qr-frame[data-state=fail] { --snk: var(--destructive); }
     .blh-qr-frame[data-state=timeout] { --snk: var(--muted-foreground); }
+    .blh-snk-canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 264px;
+      height: 264px;
+      image-rendering: pixelated;
+      pointer-events: none;
+    }
     .blh-qr-frame .blh-qr-box {
-      position: relative;
+      position: absolute;
+      left: 24px;
+      top: 24px;
       box-sizing: border-box;
       width: 216px;
       height: 216px;
       margin: 0;
     }
-    .blh-snk-track { position: absolute; inset: 0; pointer-events: none; }
-    .blh-snk-cell {
-      position: absolute;
-      width: 6px;
-      height: 6px;
-      margin: 1px;
-      background: var(--muted-foreground);
-      opacity: 0.22;
-    }
-    .blh-snk-cell.on { background: var(--snk); opacity: 0.6; }
-    .blh-snk-cell.on.h { opacity: 1; }
-    .blh-qr-frame:not([data-state=wait]) .blh-snk-cell.on { opacity: 1; }
-    .blh-qr-frame.blh-snk-off .blh-snk-cell.on { visibility: hidden; }
     .blh-qr-frame[data-state=fail] .blh-qr-box canvas,
     .blh-qr-frame[data-state=fail] .blh-qr-box img,
     .blh-qr-frame[data-state=timeout] .blh-qr-box canvas,
@@ -2664,31 +2658,127 @@
 
   /* ---------- 二维码贪吃蛇边框 ---------- */
 
-  const SNAKE = { side: 29, cell: 8, length: 10, tick: 110, growStep: 8, growTick: 30 };
-  let snakeState = null; // { frame, cells, head, len, timer }
+  // <snake-logic>
+  // 场地 33x33 格，中间 27x27 被二维码占住，只剩 3 格宽的外圈可走；每格 8px，由一块画布绘制，不画格子
+  const SNAKE = { cols: 33, cell: 8, band: 3, tick: 110, startLen: 4, maxLen: 14 };
+
+  const snakeKey = (x, y) => y * SNAKE.cols + x;
+  const snakeInField = (x, y) => x >= 0 && y >= 0 && x < SNAKE.cols && y < SNAKE.cols;
+  const snakeInQR = (x, y) =>
+    x >= SNAKE.band && x < SNAKE.cols - SNAKE.band && y >= SNAKE.band && y < SNAKE.cols - SNAKE.band;
+
+  // 食物：随机放在空位上，尽量离蛇头远一点，让蛇有路可走
+  function snakeSpawnFood(st) {
+    const taken = new Set(st.body.map(([x, y]) => snakeKey(x, y)));
+    const head = st.body[0];
+    const all = [];
+    const far = [];
+    for (let y = 0; y < SNAKE.cols; y++) {
+      for (let x = 0; x < SNAKE.cols; x++) {
+        if (snakeInQR(x, y) || taken.has(snakeKey(x, y))) continue;
+        all.push([x, y]);
+        if (Math.abs(x - head[0]) + Math.abs(y - head[1]) >= 6) far.push([x, y]);
+      }
+    }
+    const pool = far.length ? far : all;
+    st.food = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
+  }
+
+  function snakeNew() {
+    const body = [];
+    for (let i = 0; i < SNAKE.startLen; i++) body.push([SNAKE.startLen - 1 - i, 1]);
+    const st = { body, len: SNAKE.startLen, food: null, eaten: 0 };
+    snakeSpawnFood(st);
+    return st;
+  }
+
+  // 走一步：用广度优先搜索找到食物的最短路径（同样长时随机选），绕开自己和二维码；无路可走则重开
+  // 返回 "move" | "ate" | "reset"
+  function snakeStep(st) {
+    const head = st.body[0];
+    const tailMoves = st.body.length >= st.len;
+    const blocked = new Set((tailMoves ? st.body.slice(0, -1) : st.body).map(([x, y]) => snakeKey(x, y)));
+    const free = (x, y) => snakeInField(x, y) && !snakeInQR(x, y) && !blocked.has(snakeKey(x, y));
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    let next = null;
+
+    if (st.food) {
+      const [fx, fy] = st.food;
+      const prev = new Map([[snakeKey(head[0], head[1]), null]]);
+      const queue = [head];
+      for (let qi = 0; qi < queue.length && !next; qi++) {
+        const [cx, cy] = queue[qi];
+        const order = dirs.slice().sort(() => Math.random() - 0.5);
+        for (const [dx, dy] of order) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          const k = snakeKey(nx, ny);
+          if (!free(nx, ny) || prev.has(k)) continue;
+          prev.set(k, [cx, cy]);
+          if (nx === fx && ny === fy) {
+            let cur = [nx, ny];
+            for (;;) {
+              const p = prev.get(snakeKey(cur[0], cur[1]));
+              if (p[0] === head[0] && p[1] === head[1]) break;
+              cur = p;
+            }
+            next = cur;
+            break;
+          }
+          queue.push([nx, ny]);
+        }
+      }
+    }
+
+    if (!next) {
+      const options = dirs.map(([dx, dy]) => [head[0] + dx, head[1] + dy]).filter(([x, y]) => free(x, y));
+      if (!options.length) {
+        Object.assign(st, snakeNew());
+        return 'reset';
+      }
+      next = options[Math.floor(Math.random() * options.length)];
+    }
+
+    st.body.unshift(next);
+    const ate = Boolean(st.food) && next[0] === st.food[0] && next[1] === st.food[1];
+    if (ate) {
+      st.len = Math.min(SNAKE.maxLen, st.len + 1);
+      st.eaten++;
+      snakeSpawnFood(st);
+    }
+    while (st.body.length > st.len) st.body.pop();
+    return ate ? 'ate' : 'move';
+  }
+  // </snake-logic>
 
   const prefersReducedMotion = () =>
     Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-  // 方形轨道坐标，顺时针：上边 -> 右边 -> 下边 -> 左边，共 4 * side - 4 = 112 格
-  function snakeRingCoords() {
-    const last = SNAKE.side - 1;
-    const out = [];
-    for (let c = 0; c <= last; c++) out.push([c, 0]);
-    for (let r = 1; r <= last; r++) out.push([last, r]);
-    for (let c = last - 1; c >= 0; c--) out.push([c, last]);
-    for (let r = last - 1; r >= 1; r--) out.push([0, r]);
-    return out;
+  let snakeState = null; // { frame, ctx, st, timer, tick }
+
+  // 颜色取自边框上的 --snk：等待用主题粉色，通过绿色，失败红色，超时灰色
+  function snakeColor(frame) {
+    return getComputedStyle(frame).getPropertyValue('--snk').trim() || '#fb7299';
   }
 
-  function snakePaint() {
-    const st = snakeState;
-    if (!st) return;
-    const n = st.cells.length;
-    for (let i = 0; i < n; i++) {
-      const age = (st.head - i + n) % n;
-      st.cells[i].className = 'blh-snk-cell' + (age < st.len ? ' on' : '') + (age === 0 ? ' h' : '');
+  function snakeDraw(visible = true) {
+    const sn = snakeState;
+    if (!sn) return;
+    const { ctx, st, frame } = sn;
+    const c = SNAKE.cell;
+    ctx.clearRect(0, 0, SNAKE.cols * c, SNAKE.cols * c);
+    if (!visible) return;
+    ctx.fillStyle = snakeColor(frame);
+    // 食物：只在等待时显示，一个居中的小方点，轻微闪烁
+    if (st.food && frame.dataset.state === 'wait' && sn.tick % 4 < 3) {
+      ctx.globalAlpha = 1;
+      ctx.fillRect(st.food[0] * c + 2, st.food[1] * c + 2, c - 4, c - 4);
     }
+    for (let i = st.body.length - 1; i >= 0; i--) {
+      ctx.globalAlpha = i === 0 ? 1 : 0.7;
+      ctx.fillRect(st.body[i][0] * c, st.body[i][1] * c, c, c);
+    }
+    ctx.globalAlpha = 1;
   }
 
   function snakeStop() {
@@ -2698,58 +2788,42 @@
 
   function initQRSnake(frame) {
     snakeStop();
-    const track = el('div', { class: 'blh-snk-track' });
-    const cells = snakeRingCoords().map(([c, r]) => {
-      const cell = el('div', { class: 'blh-snk-cell', style: `left:${c * SNAKE.cell}px;top:${r * SNAKE.cell}px` });
-      track.appendChild(cell);
-      return cell;
-    });
-    frame.insertBefore(track, frame.firstChild);
-    const st = { frame, cells, head: 0, len: SNAKE.length, timer: null };
-    snakeState = st;
-    snakePaint();
+    const px = SNAKE.cols * SNAKE.cell;
+    const canvas = el('canvas', { class: 'blh-snk-canvas', width: px, height: px });
+    frame.insertBefore(canvas, frame.firstChild);
+    const sn = { frame, ctx: canvas.getContext('2d'), st: snakeNew(), timer: null, tick: 0 };
+    snakeState = sn;
+    snakeDraw();
     if (prefersReducedMotion()) return;
-    st.timer = setInterval(() => {
-      st.head = (st.head + 1) % cells.length;
-      snakePaint();
+    sn.timer = setInterval(() => {
+      sn.tick++;
+      snakeStep(sn.st);
+      snakeDraw();
     }, SNAKE.tick);
   }
 
-  // 结束状态：ok 长满整圈；fail 闪两下；timeout 停住（颜色由 data-state 决定）
+  // 结束状态：蛇停住并换色；通过和失败闪两下，超时直接停住
   function snakeSetState(state) {
-    const st = snakeState;
-    if (!st) return;
-    if (st.timer) {
-      clearInterval(st.timer);
-      st.timer = null;
+    const sn = snakeState;
+    if (!sn) return;
+    if (sn.timer) {
+      clearInterval(sn.timer);
+      sn.timer = null;
     }
-    const reduce = prefersReducedMotion();
-    if (state === 'ok') {
-      if (reduce) {
-        st.len = st.cells.length;
-        snakePaint();
-        return;
+    if (state === 'timeout' || prefersReducedMotion()) {
+      snakeDraw(true);
+      return;
+    }
+    let n = 0;
+    sn.timer = setInterval(() => {
+      n++;
+      snakeDraw(n % 2 === 0);
+      if (n >= 4) {
+        clearInterval(sn.timer);
+        sn.timer = null;
+        snakeDraw(true);
       }
-      st.timer = setInterval(() => {
-        st.len = Math.min(st.cells.length, st.len + SNAKE.growStep);
-        snakePaint();
-        if (st.len >= st.cells.length) {
-          clearInterval(st.timer);
-          st.timer = null;
-        }
-      }, SNAKE.growTick);
-    } else if (state === 'fail' && !reduce) {
-      let n = 0;
-      st.timer = setInterval(() => {
-        n++;
-        st.frame.classList.toggle('blh-snk-off', n % 2 === 1);
-        if (n >= 4) {
-          clearInterval(st.timer);
-          st.timer = null;
-          st.frame.classList.remove('blh-snk-off');
-        }
-      }, 140);
-    }
+    }, 140);
   }
 
   function hideQRCode() {
