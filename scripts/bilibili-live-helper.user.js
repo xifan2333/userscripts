@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.1.0
+// @version      3.1.1
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -92,7 +92,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.1.0";
+  const FALLBACK_SCRIPT_VERSION = "3.1.1";
 
   function scriptVersion() {
     try {
@@ -2089,7 +2089,16 @@
         handleStartLiveSuccess(result.data, title, areaId);
         return;
       }
-      console.info("[BiliLive] startLive 响应:", result.code, result.message, result.data ? Object.keys(result.data) : null);
+      const respData = result.data || {};
+      console.info("[BiliLive] startLive 响应:", result.code, result.message, {
+        keys: Object.keys(respData),
+        need_face_auth: respData.need_face_auth,
+        qr: respData.qr,
+        risk_extra: respData.risk_extra,
+        notice: respData.notice,
+        status: respData.status,
+        change: respData.change,
+      });
       if (result.code === 60024 || result.code === 60043 || result.data?.qr) {
         let qrUrl = result.data?.qr || "";
         if (result.code === 60043) {
