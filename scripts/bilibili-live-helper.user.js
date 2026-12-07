@@ -72,6 +72,7 @@
     DANMU_INFO: `${API_BASE}/xlive/web-room/v1/index/getDanmuInfo`,
     ONLINE_RANK: `${API_BASE}/xlive/general-interface/v1/rank/queryContributionRank`,
     SEND_MSG: `${API_BASE}/msg/send`,
+    ONLINE_GOLD_RANK: `${API_BASE}/xlive/general-interface/v1/rank/getOnlineGoldRank`,
   };
 
   // 直播姬 APP 签名常量（与 bili-live-hime 一致）
@@ -1408,7 +1409,80 @@
     }, 30000);
   }
 
+  // 在线观众接口 getOnlineGoldRank：按 pageSize=50 翻页，直到凑够 onlineNum 或没有更多数据
+  async function fetchOnlineGoldRank(ruid, targetRoomId) {
+    const pageSize = 50;
+    const maxPages = 10; // 实测接口最多返回约 450 人（9 页），第 10 页起为空
+    const seen = new Map();
+    let onlineNum = null;
+    for (let page = 1; page <= maxPages; page++) {
+      const query = new URLSearchParams({ ruid, roomId: targetRoomId, page, pageSize }).toString();
+      const res = await biliApi(`${API.ONLINE_GOLD_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
+      if (page === 1) {
+        console.info(
+          "[BiliLive] getOnlineGoldRank 响应:",
+          res.code,
+          res.message,
+          "onlineNum=",
+          res.data?.onlineNum,
+          res.data ? Object.keys(res.data) : null
+        );
+      }
+      if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
+      const data = res.data || {};
+      if (page === 1 && typeof data.onlineNum === "number") onlineNum = data.onlineNum;
+      const items = data.OnlineRankItem || [];
+      items.forEach((item) => {
+        if (item && item.uid && !seen.has(item.uid)) seen.set(item.uid, item);
+      });
+      if (items.length < pageSize) break;
+      if (onlineNum !== null && seen.size >= onlineNum) break;
+    }
+    return { onlineNum, items: Array.from(seen.values()) };
+  }
+
+  function renderAudienceList(list, items) {
+    list.innerHTML = "";
+    if (!items.length) {
+      list.appendChild(el("div", { class: "blh-aud-empty", text: "暂无在线观众（未开播或榜单为空）" }));
+      return;
+    }
+    items.forEach((item, index) => {
+      list.appendChild(
+        el("div", { class: "blh-aud-item" }, [
+          el("span", { class: "blh-aud-rank", text: String(item.userRank ?? index + 1) }),
+          el("span", { class: "blh-aud-name", text: item.name || "", title: `UID ${item.uid}` }),
+          el("span", { class: "blh-aud-score", text: item.score !== undefined ? String(item.score) : "" }),
+        ])
+      );
+    });
+  }
+
   async function refreshOnlineRank() {
+    const list = $("#blh-aud-list");
+    const title = $("#blh-aud-title");
+    if (!list || !title) return;
+    const target = currentRoomTarget();
+    if (!target) {
+      list.textContent = "请先在「推流控制台」填写房间 ID";
+      return;
+    }
+    try {
+      const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+      const data = info?.data;
+      if (!data?.uid) throw new Error(info?.message || "无法获取房间信息");
+      const { onlineNum, items } = await fetchOnlineGoldRank(data.uid, data.room_id);
+      const total = onlineNum ?? items.length;
+      const partial = onlineNum !== null && items.length < onlineNum ? "，接口仅返回榜单前列" : "";
+      title.textContent = `在线观众 ${total}（列表 ${items.length} 位${partial} · 人气 ${data.online ?? "-"}）`;
+      renderAudienceList(list, items);
+    } catch (error) {
+      console.warn("[BiliLive] getOnlineGoldRank 失败，回退 queryContributionRank:", error);
+      await refreshOnlineRankLegacy();
+    }
+  }
+
+  async function refreshOnlineRankLegacy() {
     const list = $("#blh-aud-list");
     const title = $("#blh-aud-title");
     if (!list || !title) return;
@@ -1435,7 +1509,7 @@
       console.info("[BiliLive] 在线榜响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
       if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
       const items = res.data?.item || [];
-      title.textContent = `在线观众（高能榜 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
+      title.textContent = `在线观众 ${res.data?.count ?? items.length}（列表 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
       list.innerHTML = "";
       if (!items.length) {
         list.appendChild(el("div", { class: "blh-aud-empty", text: "暂无在线观众（未开播或榜单为空）" }));

@@ -6,7 +6,7 @@
 
 | 名称 | 版本 | 描述 | 使用文档 | 安装地址 |
 |------|------|------|----------|----------|
-| B站推流码获取工具 | 3.0.0 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
+| B站推流码获取工具 | 3.0.0 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、在线观众与实时弹幕（可回复）、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
 
 ## 安装方法
 
@@ -21,7 +21,7 @@
 ## 参考
 
 - [Rsplwe/bili-live-hime](https://github.com/Rsplwe/bili-live-hime)：B 站直播姬 appkey/sign 签名与接口参数
-- [SocialSisterYi/bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)：B 站接口字段说明
+- [bilibili-API-collect 文档镜像](https://sessionhu.github.io/bilibili-API-collect/)：B 站接口字段说明（原仓库已下架）
 - [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)：界面像素字体
 - [pixelcn](https://pixelcn.vercel.app)：界面像素风 CSS（Shadow DOM 内加载，不污染页面）
 - [Pixelarticons](https://pixelarticons.com)：界面像素图标（24×24 内联 SVG）
