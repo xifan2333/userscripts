@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.1.2
+// @version      3.2.0
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -73,6 +73,9 @@
     ONLINE_RANK: `${API_BASE}/xlive/general-interface/v1/rank/queryContributionRank`,
     SEND_MSG: `${API_BASE}/msg/send`,
     ONLINE_GOLD_RANK: `${API_BASE}/xlive/general-interface/v1/rank/getOnlineGoldRank`,
+    FACE_REGISTER_V2: "https://api.bilibili.com/x/gaia-vgate/v2/register",
+    FACE_PRECHECK_V2: "https://api.bilibili.com/x/gaia-vgate/v2/validatePreCheck",
+    REPORT_FACE: `${API_BASE}/xlive/app-blink/v1/preLive/ReportFaceRecognition`,
   };
 
   // 直播姬 APP 签名常量（与 bili-live-hime 一致）
@@ -92,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.1.2";
+  const FALLBACK_SCRIPT_VERSION = "3.2.0";
 
   function scriptVersion() {
     try {
@@ -114,6 +117,115 @@
     "user-agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
   };
+
+  /* ========================================================================
+   * 调试日志：内存环形缓冲 + 控制台 + 面板「日志」页
+   * - 新代码：const log = LOG.scope("face"); log.info("消息", 数据对象)
+   * - 旧写法 LOG.info("[BiliLive] ...", ...) 记为 app 域
+   * - 写入前统一脱敏：推流码、Cookie、csrf 等被遮蔽；token / v_voucher 只保留前 10 位
+   * ===================================================================== */
+
+  const LOG = (function () {
+    const MAX_ENTRIES = 600;
+    const PREFIX = "[BiliLive] ";
+    const HIDDEN_KEYS = new Set([
+      "rtmp", "rtmp_backup", "protocols", "protocols_backup", "live_key",
+      "sub_session_key", "up_stream_extra", "csrf", "csrf_token", "sessdata",
+      "bili_jct", "access_key", "sign", "w_rid", "addr", "new_link",
+    ]);
+    const PARTIAL_KEYS = new Set(["token", "v_voucher", "content"]);
+    const entries = [];
+    const listeners = new Set();
+
+    function mask(value) {
+      const text = String(value);
+      return text.length <= 10 ? "***" : `${text.slice(0, 10)}…(${text.length})`;
+    }
+
+    function redact(value, depth = 0) {
+      if (value === null || value === undefined || typeof value !== "object") return value;
+      if (depth > 6) return "[过深]";
+      if (Array.isArray(value)) return value.map((item) => redact(item, depth + 1));
+      const out = {};
+      Object.keys(value).forEach((key) => {
+        const lower = key.toLowerCase();
+        const item = value[key];
+        if (HIDDEN_KEYS.has(lower)) out[key] = item ? "[已隐藏]" : item;
+        else if (PARTIAL_KEYS.has(lower) && typeof item === "string") out[key] = item ? mask(item) : item;
+        else out[key] = redact(item, depth + 1);
+      });
+      return out;
+    }
+
+    function fmt(item) {
+      if (typeof item === "string") return item;
+      if (item instanceof Error) return `${item.name}: ${item.message}`;
+      if (item === undefined) return "undefined";
+      try {
+        return JSON.stringify(redact(item), null, 2);
+      } catch (error) {
+        return String(item);
+      }
+    }
+
+    const pad = (n, w = 2) => String(n).padStart(w, "0");
+    const stamp = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+    const line = (e) => `${stamp(e.time)} ${e.level.toUpperCase().padEnd(5)} [${e.scope}] ${e.text}`;
+
+    function push(level, scope, args) {
+      const list = args.slice();
+      if (typeof list[0] === "string" && list[0].startsWith(PREFIX)) list[0] = list[0].slice(PREFIX.length);
+      const entry = { time: new Date(), level, scope, text: list.map(fmt).join(" ") };
+      entries.push(entry);
+      if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
+      try {
+        console[level](`[BiliLive][${scope}]`, entry.text);
+      } catch (error) {
+        /* 控制台不可用时忽略 */
+      }
+      listeners.forEach((fn) => {
+        try {
+          fn(entry);
+        } catch (error) {
+          /* 监听器异常不影响主流程 */
+        }
+      });
+      return entry;
+    }
+
+    function scoped(scope) {
+      return {
+        debug: (...args) => push("debug", scope, args),
+        info: (...args) => push("info", scope, args),
+        warn: (...args) => push("warn", scope, args),
+        error: (...args) => push("error", scope, args),
+      };
+    }
+
+    const root = scoped("app");
+    root.scope = scoped;
+    root.entries = () => entries;
+    root.line = line;
+    root.clear = () => {
+      entries.length = 0;
+    };
+    root.subscribe = (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    };
+    root.text = () => {
+      const head = [
+        `B站推流码获取工具 v${scriptVersion()}`,
+        `UA: ${navigator.userAgent}`,
+        `页面: ${location.href}`,
+        `导出时间: ${new Date().toISOString()}`,
+        "（推流码、Cookie、csrf 已脱敏）",
+        "",
+      ];
+      return head.concat(entries.map(line)).join("\n");
+    };
+    return root;
+  })();
 
   /* ========================================================================
    * MD5（仅用于直播姬签名，内联实现避免依赖外部 CDN）
@@ -683,6 +795,23 @@
     }
     .blh-reply-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+    /* ---------- 日志页 ---------- */
+    .blh-log-list {
+      height: 260px;
+      overflow-y: auto;
+      padding: 4px 6px;
+      font-family: var(--blh-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+    }
+    .blh-log-line { margin-bottom: 2px; }
+    .blh-log-line.debug { color: var(--muted-foreground); }
+    .blh-log-line.warn { color: var(--primary); }
+    .blh-log-line.error { color: var(--destructive); }
+
     /* ---------- 确认弹窗 ---------- */
     .blh-confirm-card { width: 280px; }
     .blh-confirm-card .blh-confirm-body { margin: 0 0 12px; font-size: 14px; line-height: 1.5; color: var(--popover-foreground); }
@@ -708,18 +837,42 @@
     });
   }
 
+  const httpLog = LOG.scope("http");
+
+  // options：signed 直播姬签名；headers 覆盖默认请求头；logBody 把完整响应记入日志；quiet 轮询用，不记请求/响应摘要
   async function biliApi(url, options = {}) {
-    const { method = "GET", data = null, signed = false, headers = null } = options;
+    const { method = "GET", data = null, signed = false, headers = null, logBody = false, quiet = false } = options;
     const request = { method, url, headers: { ...REQUEST_HEADERS, ...(headers || {}) } };
     if (data) {
       request.data = signed ? appSign(data) : new URLSearchParams(data).toString();
     }
-    const response = await gmRequest(request);
+    const shortUrl = url.replace(/([?&](?:sign|w_rid|access_key)=)[^&]*/g, "$1***");
+    const started = Date.now();
+    if (!quiet) {
+      if (data) httpLog.debug(`→ ${method} ${shortUrl}`, { body: data, signed });
+      else httpLog.debug(`→ ${method} ${shortUrl}`);
+    }
+
+    let response;
     try {
-      return JSON.parse(response.responseText);
+      response = await gmRequest(request);
     } catch (error) {
+      httpLog.warn(`✗ ${method} ${shortUrl} 请求失败 (${Date.now() - started}ms)`, error);
+      throw error;
+    }
+
+    let json;
+    try {
+      json = JSON.parse(response.responseText);
+    } catch (error) {
+      httpLog.warn(`✗ ${method} ${shortUrl} 响应解析失败 HTTP ${response.status}`, String(response.responseText || "").slice(0, 300));
       throw new Error("接口响应解析失败");
     }
+
+    const summary = `← ${method} ${shortUrl} HTTP ${response.status} code=${json?.code} msg=${json?.message ?? json?.msg ?? ""} (${Date.now() - started}ms)`;
+    if (logBody) httpLog.info(summary, json);
+    else if (!quiet) httpLog.debug(summary);
+    return json;
   }
 
   function notify(text, isError = false) {
@@ -822,7 +975,7 @@
       buildShadow();
       restoreLiveState();
     } catch (error) {
-      console.error("[BiliLive] 初始化失败:", error);
+      LOG.error("[BiliLive] 初始化失败:", error);
     }
   }
 
@@ -925,6 +1078,7 @@
     body.appendChild(createConsoleTab());
     body.appendChild(createAudienceTab());
     body.appendChild(createAccountTab());
+    body.appendChild(createLogTab());
     panel.appendChild(body);
 
     makeDraggable(panel, panel.querySelector(".blh-titlebar"));
@@ -992,8 +1146,14 @@
       text: "观众弹幕",
       onclick: () => switchTab("audience"),
     });
-    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAudience, tabAccount]);
-    bar._tabs = { console: tabConsole, audience: tabAudience, account: tabAccount };
+    const tabLog = el("button", {
+      class: "blh-tab",
+      type: "button",
+      text: "日志",
+      onclick: () => switchTab("log"),
+    });
+    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAudience, tabAccount, tabLog]);
+    bar._tabs = { console: tabConsole, audience: tabAudience, account: tabAccount, log: tabLog };
     return bar;
   }
 
@@ -1005,6 +1165,7 @@
     });
     if (name === "account") loadAndRenderCookies();
     if (name === "audience") startAudienceAutoRefresh();
+    if (name === "log") renderLogList();
   }
 
   /* ---------- 推流控制台 Tab ---------- */
@@ -1379,7 +1540,7 @@
           csrf_token: csrf,
         },
       });
-      console.info("[BiliLive] 发送弹幕响应:", res.code, res.message);
+      LOG.info("[BiliLive] 发送弹幕响应:", res.code, res.message);
       if (res.code === 0) {
         if (input) input.value = "";
         setReplyTarget(null);
@@ -1388,7 +1549,7 @@
         showMessage(`发送失败: ${res.message || res.msg || "未知错误"} (${res.code})`, true);
       }
     } catch (error) {
-      console.error("[BiliLive] 发送弹幕失败:", error);
+      LOG.error("[BiliLive] 发送弹幕失败:", error);
       showMessage(error.message || "发送弹幕失败", true);
     } finally {
       if (button) button.disabled = false;
@@ -1419,7 +1580,7 @@
       const query = new URLSearchParams({ ruid, roomId: targetRoomId, page, pageSize }).toString();
       const res = await biliApi(`${API.ONLINE_GOLD_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
       if (page === 1) {
-        console.info(
+        LOG.info(
           "[BiliLive] getOnlineGoldRank 响应:",
           res.code,
           res.message,
@@ -1477,7 +1638,7 @@
       title.textContent = `在线观众 ${total}（列表 ${items.length} 位${partial} · 人气 ${data.online ?? "-"}）`;
       renderAudienceList(list, items);
     } catch (error) {
-      console.warn("[BiliLive] getOnlineGoldRank 失败，回退 queryContributionRank:", error);
+      LOG.warn("[BiliLive] getOnlineGoldRank 失败，回退 queryContributionRank:", error);
       await refreshOnlineRankLegacy();
     }
   }
@@ -1506,7 +1667,7 @@
         web_location: "444.8",
       });
       const res = await biliApi(`${API.ONLINE_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
-      console.info("[BiliLive] 在线榜响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
+      LOG.info("[BiliLive] 在线榜响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
       if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
       const items = res.data?.item || [];
       title.textContent = `在线观众 ${res.data?.count ?? items.length}（列表 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
@@ -1525,7 +1686,7 @@
         );
       });
     } catch (error) {
-      console.warn("[BiliLive] 在线观众获取失败:", error);
+      LOG.warn("[BiliLive] 在线观众获取失败:", error);
       list.textContent = `获取失败：${error.message || error}`;
     }
   }
@@ -1611,7 +1772,7 @@
       if (!realId) throw new Error(info?.message || "无法获取房间信息");
       const query = await encWbi({ id: realId, type: 0, web_location: "444.8" });
       const res = await biliApi(`${API.DANMU_INFO}?${query}`, { headers: LIVE_WEB_HEADERS });
-      console.info("[BiliLive] getDanmuInfo 响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
+      LOG.info("[BiliLive] getDanmuInfo 响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
       if (res.code !== 0 || !res.data?.token) {
         throw new Error(`${res.message || "获取弹幕服务器失败"} (${res.code})`);
       }
@@ -1635,7 +1796,7 @@
         key: res.data.token,
       });
     } catch (error) {
-      console.error("[BiliLive] 弹幕连接失败:", error);
+      LOG.error("[BiliLive] 弹幕连接失败:", error);
       danmakuWanted = false;
       setDanmakuState("未连接", false);
       showMessage(error.message || "弹幕连接失败", true);
@@ -1649,10 +1810,10 @@
     ws.onopen = () => ws.send(packDanmakuPacket(7, JSON.stringify(auth)));
     ws.onmessage = (event) => {
       handleDanmakuBuffer(new Uint8Array(event.data)).catch((error) => {
-        console.warn("[BiliLive] 弹幕数据解析失败:", error);
+        LOG.warn("[BiliLive] 弹幕数据解析失败:", error);
       });
     };
-    ws.onerror = () => console.warn("[BiliLive] 弹幕 WebSocket 出错");
+    ws.onerror = () => LOG.warn("[BiliLive] 弹幕 WebSocket 出错");
     ws.onclose = () => {
       if (danmakuWs !== ws) return;
       if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
@@ -1735,6 +1896,63 @@
       appendDanmaku(msg.data.uname || "", `赠送 ${msg.data.giftName || "礼物"} x${msg.data.num || 1}`, "gift");
     }
   }
+
+  /* ---------- 日志 Tab ---------- */
+
+  function createLogTab() {
+    const tab = el("div", { id: "blh-tab-log", hidden: true });
+    const copyBtn = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      html: `${icon("copy", 12)}<span>复制全部</span>`,
+      onclick: () => copyWithButton(LOG.text(), copyBtn),
+    });
+    const clearBtn = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      html: `${icon("close", 12)}<span>清空</span>`,
+      onclick: () => {
+        LOG.clear();
+        renderLogList();
+      },
+    });
+    tab.appendChild(
+      el("div", { class: "blh-aud-head" }, [
+        el("span", { id: "blh-log-title", text: "调试日志" }),
+        el("div", { style: "display:flex;gap:6px" }, [copyBtn, clearBtn]),
+      ])
+    );
+    tab.appendChild(el("div", { class: "blh-log-list pixel-sunken", id: "blh-log-list" }));
+    tab.appendChild(
+      el("div", { class: "blh-label", style: "margin-top:6px", text: "推流码、Cookie、csrf 已脱敏；最多保留最近 600 条" })
+    );
+    return tab;
+  }
+
+  function logLineNode(entry) {
+    return el("div", { class: `blh-log-line ${entry.level}`, text: LOG.line(entry) });
+  }
+
+  function renderLogList() {
+    const list = $("#blh-log-list");
+    if (!list) return;
+    list.innerHTML = "";
+    LOG.entries().forEach((entry) => list.appendChild(logLineNode(entry)));
+    list.scrollTop = list.scrollHeight;
+    const title = $("#blh-log-title");
+    if (title) title.textContent = `调试日志（${LOG.entries().length} 条）`;
+  }
+
+  // 日志页可见时实时追加
+  LOG.subscribe((entry) => {
+    const tab = $("#blh-tab-log");
+    const list = $("#blh-log-list");
+    if (!tab || !list || tab.hidden) return;
+    const stick = list.scrollTop + list.clientHeight >= list.scrollHeight - 8;
+    list.appendChild(logLineNode(entry));
+    while (list.children.length > 600) list.firstChild.remove();
+    if (stick) list.scrollTop = list.scrollHeight;
+  });
 
   /* ---------- 拖动 / 外部点击 ---------- */
 
@@ -1847,7 +2065,7 @@
       renderAreaSelectors();
       return areaList;
     } catch (error) {
-      console.error("[BiliLive] 分区列表加载失败:", error);
+      LOG.error("[BiliLive] 分区列表加载失败:", error);
       if (loading) {
         loading.textContent = "分区列表加载失败，点击此处重试";
         loading.style.color = "var(--destructive)";
@@ -1932,7 +2150,6 @@
     return String(nav.data.mid);
   }
 
-  const FACE_AUTH_PAGE = "https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid=";
 
   async function autoFillRoomIdByAccount(button) {
     const original = button.innerHTML;
@@ -1975,7 +2192,7 @@
         titleInput.value = data.title;
       }
     } catch (error) {
-      if (!silent) console.warn("[BiliLive] 房间状态获取失败:", error);
+      if (!silent) LOG.warn("[BiliLive] 房间状态获取失败:", error);
     }
   }
 
@@ -2011,7 +2228,7 @@
         showMessage("该房间正在直播中（可能由其他工具开启）");
       }
     } catch (error) {
-      console.warn("[BiliLive] 直播状态检查失败:", error);
+      LOG.warn("[BiliLive] 直播状态检查失败:", error);
     }
   }
 
@@ -2036,7 +2253,7 @@
         return fresh;
       }
     } catch (error) {
-      console.warn("[BiliLive] 直播姬版本获取失败，使用兜底版本:", error);
+      LOG.warn("[BiliLive] 直播姬版本获取失败，使用兜底版本:", error);
     }
     return { version: FALLBACK_VERSION, build: FALLBACK_BUILD, ts: 0 };
   }
@@ -2085,32 +2302,22 @@
       }
 
       const result = await requestStartLive(roomId, areaId);
-      console.info("[BiliLive] startLive 完整响应:\n" + JSON.stringify(result, null, 2));
+      LOG.info("[BiliLive] startLive 完整响应:\n" + JSON.stringify(result, null, 2));
       if (result.code === 0) {
         handleStartLiveSuccess(result.data, title, areaId);
         return;
       }
       if (result.code === 60024 || result.code === 60043 || result.data?.qr) {
-        let qrUrl = result.data?.qr || "";
-        if (result.code === 60043) {
-          // 60043 不带 data.qr，需自行用账号 uid 拼人脸验证页链接（与 bili-live-hime 一致）
-          const uid = await getCurrentUid();
-          if (!uid) {
-            startLiveButton.disabled = false;
-            return showMessage("需要人脸验证，但无法获取账号 UID，请确认已登录", true);
-          }
-          qrUrl = `${FACE_AUTH_PAGE}${uid}`;
-        }
         showMessage("需要人脸验证，请用 B 站客户端扫码");
-        await handleFaceAuth(qrUrl, roomId, title, areaId, result.code);
+        await handleFaceAuth(result, roomId, title, areaId);
         return;
       }
       startLiveButton.disabled = false;
-      console.error("[BiliLive] startLive 失败:", result);
+      LOG.error("[BiliLive] startLive 失败:", result);
       showMessage(`获取推流码失败: ${result.message || "未知错误"} (${result.code})`, true);
     } catch (error) {
       startLiveButton.disabled = false;
-      console.error("[BiliLive] startLive 请求异常:", error);
+      LOG.error("[BiliLive] startLive 请求异常:", error);
       showMessage(error.message || "网络请求失败", true);
     }
   }
@@ -2118,15 +2325,23 @@
   async function retryStartLive(targetRoomId, title, areaId) {
     try {
       const result = await requestStartLive(targetRoomId, areaId);
-      console.info("[BiliLive] retryStartLive 完整响应:\n" + JSON.stringify(result, null, 2));
+      LOG.info("[BiliLive] retryStartLive 完整响应:\n" + JSON.stringify(result, null, 2));
       if (result.code === 0) {
         handleStartLiveSuccess(result.data, title, areaId);
         return;
       }
       startLiveButton.disabled = false;
-      showMessage(`重试开播失败: ${result.message || "未知错误"} (${result.code})`, true);
+      faceLog.warn(`重试开播未成功 code=${result.code}`, result);
+      const again = result.code === 60024 || result.code === 60043;
+      showMessage(
+        again
+          ? `验证后仍被要求人脸认证 (${result.code})，请稍后再试，详见日志页`
+          : `重试开播失败: ${result.message || "未知错误"} (${result.code})`,
+        true
+      );
     } catch (error) {
       startLiveButton.disabled = false;
+      faceLog.error("重试开播请求异常", error);
       showMessage("重试开播请求失败", true);
     }
   }
@@ -2135,45 +2350,249 @@
    * 60024 人脸验证（二维码 + 轮询 + 倒计时）
    * ===================================================================== */
 
-  async function handleFaceAuth(qrUrl, targetRoomId, title, areaId, authCode = 60024) {
-    if (!qrUrl) {
-      startLiveButton.disabled = false;
-      return showMessage("未获取到人脸验证二维码", true);
+  // <face-codec>
+  // 加解密流程参考 Radekyspec/StartLive（startlive/core/sign/captcha_codec.py、gen_dm_track.py）
+  const FACE_CODEC = {
+    b64ToBytes(text) {
+      const bin = atob(text);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    },
+    bytesToB64(bytes) {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    },
+    // 密钥：v_voucher 去掉前 8 位后，按 secretIndex 前两个置位截取子串
+    secretKey(voucher, secretIndex) {
+      const bits = [];
+      for (let i = 0; i < 32; i++) if ((secretIndex >>> i) & 1) bits.push(i);
+      if (bits.length < 2) throw new Error(`secretIndex 至少需要两个置位，当前 ${secretIndex}`);
+      const token = voucher.length > 8 ? voucher.slice(8) : voucher;
+      return token.slice(bits[0], bits[1]);
+    },
+    // content = base64("timestamp|salt|secretIndex|base64(xor(json))")
+    async decrypt(voucher, content) {
+      const parts = atob(content).split("|");
+      if (parts.length !== 4) throw new Error(`content 解码后应有 4 段，实际 ${parts.length} 段`);
+      const timestamp = parts[0];
+      const salt = parts[1];
+      const key = this.secretKey(voucher, parseInt(parts[2], 10));
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key + timestamp)));
+      const xorKey = digest.slice(0, 16);
+      const cipher = this.b64ToBytes(parts[3]);
+      const raw = new Uint8Array(cipher.length);
+      for (let i = 0; i < cipher.length; i++) raw[i] = cipher[i] ^ xorKey[i % 16];
+      return { data: JSON.parse(new TextDecoder().decode(raw)), salt, timestamp };
+    },
+    // base64(mask + (token ^ mask ^ salt8) + salt8)，mask/salt8 默认随机
+    obfuscateToken(token, maskByte, salt8) {
+      const tokenBytes = new TextEncoder().encode(token);
+      const mask = maskByte === undefined ? crypto.getRandomValues(new Uint8Array(1))[0] : maskByte;
+      const salt = salt8 || crypto.getRandomValues(new Uint8Array(8));
+      const out = new Uint8Array(1 + tokenBytes.length + 8);
+      out[0] = mask;
+      for (let i = 0; i < tokenBytes.length; i++) out[1 + i] = tokenBytes[i] ^ mask ^ salt[i % 8];
+      out.set(salt, 1 + tokenBytes.length);
+      return this.bytesToB64(out);
+    },
+    // 与 Python urllib.parse.quote 一致：斜杠不转义
+    pyQuote(text) {
+      return encodeURIComponent(text).replace(/%2F/g, "/");
+    },
+    genDmTrack(wh = [500, 420], center = [0, 0]) {
+      const r1 = Math.floor(114 * Math.random());
+      const r2 = Math.floor(514 * Math.random());
+      const a = wh[0];
+      const b = wh[1];
+      const c = center[0];
+      const d = center[1];
+      return JSON.stringify({
+        dm_img_list: [],
+        dm_img_str: "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
+        dm_cover_img_str:
+          "QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgRGlyZWN0M0QxMSB2c181XzAgcHNfNV8wLCBEM0QxMSlHb29nbGUgSW5jLiAoSW50ZW",
+        dm_img_inter: JSON.stringify({
+          ds: [],
+          wh: [2 * a + 2 * b + 3 * r1, 4 * a - b + r1, r1],
+          of: [3 * c + 2 * d + r2, 4 * c - 4 * d + 2 * r2, r2],
+        }),
+      });
+    },
+  };
+  // </face-codec>
+
+  const faceLog = LOG.scope("face");
+  const faceSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const FACE_REALNAME_URL = "https://www.bilibili.com/h5/risk-control/realname?t=";
+  const FACE_POLL_MAX = 120; // 每秒轮询一次
+
+  function faceAuthStop(message, isError = true) {
+    hideQRCode();
+    if (startLiveButton) startLiveButton.disabled = false;
+    showMessage(message, isError);
+  }
+
+  // 与官方直播姬一致：弹出验证时同步上报一次（尽力而为，失败不影响验证）
+  async function reportFaceRecognition(areaId, message, code, targetRoomId) {
+    try {
+      await biliApi(API.REPORT_FACE, {
+        method: "POST",
+        signed: true,
+        logBody: true,
+        data: {
+          area_v2_id: String(areaId || ""),
+          csrf,
+          csrf_token: csrf,
+          face_auth_code: String(code),
+          face_auth_message: message || "",
+          room_id: String(targetRoomId),
+          scene: "startLive",
+          ts: String(Date.now()),
+        },
+      });
+    } catch (error) {
+      faceLog.warn("ReportFaceRecognition 失败（不影响验证）", error);
     }
+  }
+
+  // 入口：60024 走 V1（data.qr + IsUserIdentifiedByFaceAuth），60043 走 V2（v_voucher + gaia-vgate/v2）
+  async function handleFaceAuth(result, targetRoomId, title, areaId) {
+    const code = result.code;
     faceAuthCancelled = false;
+    faceLog.info(`需要人脸验证 code=${code} room=${targetRoomId} area=${areaId}`, {
+      message: result.message,
+      need_face_auth: result.data?.need_face_auth,
+      has_qr: Boolean(result.data?.qr),
+      has_v_voucher: Boolean(result.data?.risk_extra?.v_voucher),
+    });
+    reportFaceRecognition(areaId, result.message, code, targetRoomId);
+    try {
+      if (code === 60043) await faceAuthV2(result, targetRoomId, title, areaId);
+      else await faceAuthV1(result, targetRoomId, title, areaId);
+    } catch (error) {
+      faceLog.error("人脸验证流程异常", error);
+      faceAuthStop(`人脸验证失败：${error.message || error}，详见日志页`);
+    }
+  }
+
+  async function faceAuthV1(result, targetRoomId, title, areaId) {
+    const qrUrl = result.data?.qr;
+    if (!qrUrl) {
+      faceLog.error("60024 响应里没有 data.qr", result);
+      return faceAuthStop("未获取到人脸验证二维码，详见日志页");
+    }
     showQRCode(qrUrl);
-    const data = {
-      room_id: targetRoomId,
-      face_auth_code: String(authCode),
-      csrf_token: csrf,
-      csrf,
-      visit_id: "",
-    };
-    const maxAttempts = 120;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (faceAuthCancelled) return;
-      updateQRCountdown(maxAttempts - attempt);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      if (faceAuthCancelled) return;
+    const data = { room_id: targetRoomId, face_auth_code: "60024", csrf_token: csrf, csrf, visit_id: "" };
+    let lastBody = "";
+    for (let attempt = 0; attempt < FACE_POLL_MAX; attempt++) {
+      if (faceAuthCancelled) return faceLog.info("用户已取消（V1）");
+      updateQRCountdown(FACE_POLL_MAX - attempt);
+      await faceSleep(1000);
+      if (faceAuthCancelled) return faceLog.info("用户已取消（V1）");
       try {
-        const result = await biliApi(API.FACE_AUTH, { method: "POST", data });
-        console.info("[BiliLive] 人脸验证轮询响应:\n" + JSON.stringify(result, null, 2));
-        if (result.code === 0 && result.data?.is_identified) {
+        const res = await biliApi(API.FACE_AUTH, { method: "POST", data, quiet: true });
+        const body = JSON.stringify(res);
+        if (body !== lastBody) {
+          faceLog.info(`V1 轮询响应变化（第 ${attempt + 1} 次）`, res);
+          lastBody = body;
+        }
+        if (res.code === 0 && res.data?.is_identified) {
+          faceLog.info("V1 验证通过，重新开播一次");
           hideQRCode();
           showMessage("人脸验证成功，正在重新获取推流码…");
           await retryStartLive(targetRoomId, title, areaId);
           return;
         }
       } catch (error) {
-        console.warn("[BiliLive] 人脸验证状态查询失败:", error);
+        faceLog.warn("V1 轮询请求失败", error);
       }
     }
-    hideQRCode();
-    startLiveButton.disabled = false;
-    showMessage("人脸验证超时，请重试", true);
+    faceLog.warn("V1 轮询超时");
+    faceAuthStop("人脸验证超时，请重试");
   }
 
-  function showQRCode(qrUrl) {
+  async function faceAuthV2(result, targetRoomId, title, areaId) {
+    const voucher = result.data?.risk_extra?.v_voucher;
+    if (!voucher) {
+      faceLog.error("60043 响应里没有 risk_extra.v_voucher", result);
+      return faceAuthStop("人脸验证失败：响应里没有 v_voucher，详见日志页");
+    }
+
+    faceLog.info("V2 1/4：提交 v_voucher 到 register", { v_voucher: voucher });
+    const reg = await biliApi(API.FACE_REGISTER_V2, {
+      method: "POST",
+      headers: LIVE_WEB_HEADERS,
+      logBody: true,
+      data: { v_voucher: voucher, dm_track: "[]", csrf },
+    });
+    if (reg.code !== 0 || !reg.data?.content) {
+      faceLog.error("register 失败", reg);
+      return faceAuthStop(`人脸验证失败：register ${reg.message || "无内容"} (${reg.code})，详见日志页`);
+    }
+
+    faceLog.info("V2 2/4：解密 register 返回内容");
+    const decoded = await FACE_CODEC.decrypt(voucher, reg.data.content);
+    faceLog.info("解密结果", decoded.data);
+    const type = decoded.data?.type;
+    const rawToken = decoded.data?.token;
+    if (type !== "realname" || !rawToken) {
+      faceLog.error(`暂不支持的验证类型或缺少 token：type=${type}`, decoded.data);
+      return faceAuthStop(`暂不支持的人脸验证类型：${type || "未知"}，详见日志页`);
+    }
+
+    // 二维码里的 t 与轮询用的 token 是对同一个原始 token 各做一次独立的随机混淆
+    faceLog.info("V2 3/4：生成实名验证二维码");
+    const qrToken = FACE_CODEC.obfuscateToken(rawToken);
+    const pollToken = FACE_CODEC.obfuscateToken(rawToken);
+    const qrUrl = FACE_REALNAME_URL + FACE_CODEC.pyQuote(FACE_CODEC.pyQuote(qrToken));
+    showQRCode(qrUrl, "请使用 B 站客户端扫码，完成实名验证");
+
+    faceLog.info("V2 4/4：轮询 validatePreCheck（status=1 通过，>=2 失败或失效）");
+    let lastBody = "";
+    let hint = "";
+    for (let attempt = 0; attempt < FACE_POLL_MAX; attempt++) {
+      if (faceAuthCancelled) return faceLog.info("用户已取消（V2）");
+      updateQRCountdown(FACE_POLL_MAX - attempt, hint);
+      await faceSleep(1000);
+      if (faceAuthCancelled) return faceLog.info("用户已取消（V2）");
+      let res;
+      try {
+        res = await biliApi(API.FACE_PRECHECK_V2, {
+          method: "POST",
+          headers: LIVE_WEB_HEADERS,
+          quiet: true,
+          data: { token: pollToken, dm_track: FACE_CODEC.genDmTrack(), csrf },
+        });
+      } catch (error) {
+        faceLog.warn("validatePreCheck 请求失败", error);
+        continue;
+      }
+      const body = JSON.stringify(res);
+      if (body !== lastBody) {
+        faceLog.info(`validatePreCheck 响应变化（第 ${attempt + 1} 次）`, res);
+        lastBody = body;
+      }
+      const status = res?.data?.status;
+      if (typeof status === "number") hint = ` · status=${status}`;
+      if (status === 1) {
+        faceLog.info("V2 验证通过，重新开播一次");
+        hideQRCode();
+        showMessage("人脸验证通过，正在重新开播…");
+        await retryStartLive(targetRoomId, title, areaId);
+        return;
+      }
+      if (typeof status === "number" && status >= 2) {
+        faceLog.warn(`验证未通过或二维码失效 status=${status}`, res);
+        return faceAuthStop(`人脸验证未通过或二维码已失效 (status=${status})，请重新开播`);
+      }
+    }
+    faceLog.warn("V2 轮询超时");
+    faceAuthStop("人脸验证超时，请重试");
+  }
+
+  function showQRCode(qrUrl, hint = "请使用 B 站客户端扫码完成验证") {
     hideQRCode();
     const qrBox = el("div", { class: "blh-qr-box", id: "blh-qr-box" });
     const countdown = el("div", {
@@ -2182,6 +2601,7 @@
       text: "等待扫码…",
     });
     const cancel = () => {
+      faceLog.info("用户点击取消，停止人脸验证轮询");
       faceAuthCancelled = true;
       hideQRCode();
       if (startLiveButton) startLiveButton.disabled = false;
@@ -2196,7 +2616,7 @@
     });
     const card = el("div", { class: "blh-qr-card pixel-raised", "data-slot": "dialog-content" }, [
       el("h3", { html: `${icon("warning-box", 16)}<span>人脸验证</span>` }),
-      el("p", { text: "请使用 B 站客户端扫码完成验证" }),
+      el("p", { text: hint }),
       qrBox,
       countdown,
       el("button", {
@@ -2227,14 +2647,14 @@
         fallback();
       }
     } catch (error) {
-      console.error("[BiliLive] 二维码生成失败:", error);
+      LOG.error("[BiliLive] 二维码生成失败:", error);
       fallback();
     }
   }
 
-  function updateQRCountdown(secondsLeft) {
+  function updateQRCountdown(secondsLeft, extra = "") {
     const node = $("#blh-qr-countdown");
-    if (node) node.textContent = `轮询中，剩余 ${secondsLeft}s（点击空白处取消）`;
+    if (node) node.textContent = `轮询中，剩余 ${secondsLeft}s${extra}（点击空白处取消）`;
   }
 
   function hideQRCode() {
@@ -2421,10 +2841,10 @@
           csrf_token: csrf,
         },
       });
-      if (result.code !== 0) console.error("[BiliLive] 修改标题失败:", result);
+      if (result.code !== 0) LOG.error("[BiliLive] 修改标题失败:", result);
       return result.code === 0;
     } catch (error) {
-      console.error("[BiliLive] 修改标题请求失败:", error);
+      LOG.error("[BiliLive] 修改标题请求失败:", error);
       return false;
     }
   }
@@ -2441,10 +2861,10 @@
           csrf_token: csrf,
         },
       });
-      if (result.code !== 0) console.error("[BiliLive] 修改分区失败:", result);
+      if (result.code !== 0) LOG.error("[BiliLive] 修改分区失败:", result);
       return result.code === 0;
     } catch (error) {
-      console.error("[BiliLive] 修改分区请求失败:", error);
+      LOG.error("[BiliLive] 修改分区请求失败:", error);
       return false;
     }
   }
