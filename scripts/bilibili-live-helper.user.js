@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.2.1
+// @version      3.2.2
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.2.1";
+  const FALLBACK_SCRIPT_VERSION = "3.2.2";
 
   function scriptVersion() {
     try {
@@ -812,53 +812,51 @@
     .blh-log-line.warn { color: var(--primary); }
     .blh-log-line.error { color: var(--destructive); }
 
-    /* ---------- 二维码状态边框 ---------- */
+    /* ---------- 二维码贪吃蛇边框 ---------- */
     .blh-qr-frame {
       position: relative;
       display: flex;
       align-items: center;
       justify-content: center;
-      width: fit-content;
+      box-sizing: border-box;
+      width: 232px;
+      height: 232px;
+      padding: 8px;
       margin: 8px auto;
-      padding: 4px;
-      overflow: hidden;
       background: var(--muted);
+      --snk: var(--primary);
     }
-    .blh-qr-frame::before {
-      content: "";
+    .blh-qr-frame[data-state=ok] { --snk: #22c55e; }
+    .blh-qr-frame[data-state=fail] { --snk: var(--destructive); }
+    .blh-qr-frame[data-state=timeout] { --snk: var(--muted-foreground); }
+    .blh-qr-frame .blh-qr-box {
+      position: relative;
+      box-sizing: border-box;
+      width: 216px;
+      height: 216px;
+      margin: 0;
+    }
+    .blh-snk-track { position: absolute; inset: 0; pointer-events: none; }
+    .blh-snk-cell {
       position: absolute;
-      left: 50%;
-      top: 50%;
-      width: 300%;
-      height: 300%;
-      transform: translate(-50%, -50%);
-      background: conic-gradient(from 0deg, transparent 0deg, transparent 240deg, var(--primary) 360deg);
-      animation: blh-qr-spin 1.6s steps(16) infinite;
+      width: 6px;
+      height: 6px;
+      margin: 1px;
+      background: var(--muted-foreground);
+      opacity: 0.22;
     }
-    .blh-qr-frame .blh-qr-box { position: relative; z-index: 1; margin: 0; }
-    .blh-qr-frame[data-state="ok"]::before { animation: none; background: #22c55e; }
-    .blh-qr-frame[data-state="ok"] { animation: blh-qr-flash 0.3s steps(2) 2; }
-    .blh-qr-frame[data-state="fail"]::before { animation: none; background: var(--destructive); }
-    .blh-qr-frame[data-state="timeout"]::before { animation: none; background: var(--muted-foreground); }
-    .blh-qr-frame[data-state="fail"] .blh-qr-box canvas,
-    .blh-qr-frame[data-state="fail"] .blh-qr-box img,
-    .blh-qr-frame[data-state="timeout"] .blh-qr-box canvas,
-    .blh-qr-frame[data-state="timeout"] .blh-qr-box img { filter: grayscale(1); opacity: 0.3; }
+    .blh-snk-cell.on { background: var(--snk); opacity: 0.6; }
+    .blh-snk-cell.on.h { opacity: 1; }
+    .blh-qr-frame:not([data-state=wait]) .blh-snk-cell.on { opacity: 1; }
+    .blh-qr-frame.blh-snk-off .blh-snk-cell.on { visibility: hidden; }
+    .blh-qr-frame[data-state=fail] .blh-qr-box canvas,
+    .blh-qr-frame[data-state=fail] .blh-qr-box img,
+    .blh-qr-frame[data-state=timeout] .blh-qr-box canvas,
+    .blh-qr-frame[data-state=timeout] .blh-qr-box img { filter: grayscale(1); opacity: 0.3; }
     .blh-qr-label { font-size: 14px; margin-bottom: 8px; }
-    .blh-qr-label[data-state="ok"] { color: #4ade80; }
-    .blh-root[data-mode="light"] .blh-qr-label[data-state="ok"] { color: #15803d; }
-    .blh-qr-label[data-state="fail"] { color: var(--destructive); }
-    @keyframes blh-qr-spin {
-      from { transform: translate(-50%, -50%) rotate(0deg); }
-      to { transform: translate(-50%, -50%) rotate(360deg); }
-    }
-    @keyframes blh-qr-flash {
-      50% { filter: brightness(1.5); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .blh-qr-frame::before { animation: none; background: var(--primary); }
-      .blh-qr-frame[data-state="ok"] { animation: none; }
-    }
+    .blh-qr-label[data-state=ok] { color: #4ade80; }
+    .blh-root[data-mode=light] .blh-qr-label[data-state=ok] { color: #15803d; }
+    .blh-qr-label[data-state=fail] { color: var(--destructive); }
 
     /* ---------- 确认弹窗 ---------- */
     .blh-confirm-card { width: 280px; }
@@ -2487,7 +2485,7 @@
   // 验证通过：边框变绿并停留约 0.6 秒再关闭
   async function faceQrSuccess() {
     setQRState("ok");
-    await faceSleep(600);
+    await faceSleep(800);
     hideQRCode();
   }
 
@@ -2680,6 +2678,7 @@
     ]);
     overlay.appendChild(card);
     rootEl.appendChild(overlay);
+    initQRSnake(frame);
 
     const fallback = () =>
       (qrBox.innerHTML = `<a href="${escapeHtml(qrUrl)}" target="_blank" rel="noreferrer">二维码生成失败，点击手动打开验证页</a>`);
@@ -2711,6 +2710,7 @@
     const button = $("#blh-qr-cancel");
     const texts = { wait: "等待扫码", ok: "验证通过", fail: "二维码已失效", timeout: "已超时" };
     if (frame) frame.dataset.state = state;
+    if (state !== 'wait') snakeSetState(state);
     if (label) {
       label.dataset.state = state;
       label.textContent = texts[state] || "";
@@ -2718,7 +2718,98 @@
     if (button && state !== "wait") button.textContent = "关闭";
   }
 
+  /* ---------- 二维码贪吃蛇边框 ---------- */
+
+  const SNAKE = { side: 29, cell: 8, length: 10, tick: 110, growStep: 8, growTick: 30 };
+  let snakeState = null; // { frame, cells, head, len, timer }
+
+  const prefersReducedMotion = () =>
+    Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // 方形轨道坐标，顺时针：上边 -> 右边 -> 下边 -> 左边，共 4 * side - 4 = 112 格
+  function snakeRingCoords() {
+    const last = SNAKE.side - 1;
+    const out = [];
+    for (let c = 0; c <= last; c++) out.push([c, 0]);
+    for (let r = 1; r <= last; r++) out.push([last, r]);
+    for (let c = last - 1; c >= 0; c--) out.push([c, last]);
+    for (let r = last - 1; r >= 1; r--) out.push([0, r]);
+    return out;
+  }
+
+  function snakePaint() {
+    const st = snakeState;
+    if (!st) return;
+    const n = st.cells.length;
+    for (let i = 0; i < n; i++) {
+      const age = (st.head - i + n) % n;
+      st.cells[i].className = 'blh-snk-cell' + (age < st.len ? ' on' : '') + (age === 0 ? ' h' : '');
+    }
+  }
+
+  function snakeStop() {
+    if (snakeState && snakeState.timer) clearInterval(snakeState.timer);
+    snakeState = null;
+  }
+
+  function initQRSnake(frame) {
+    snakeStop();
+    const track = el('div', { class: 'blh-snk-track' });
+    const cells = snakeRingCoords().map(([c, r]) => {
+      const cell = el('div', { class: 'blh-snk-cell', style: `left:${c * SNAKE.cell}px;top:${r * SNAKE.cell}px` });
+      track.appendChild(cell);
+      return cell;
+    });
+    frame.insertBefore(track, frame.firstChild);
+    const st = { frame, cells, head: 0, len: SNAKE.length, timer: null };
+    snakeState = st;
+    snakePaint();
+    if (prefersReducedMotion()) return;
+    st.timer = setInterval(() => {
+      st.head = (st.head + 1) % cells.length;
+      snakePaint();
+    }, SNAKE.tick);
+  }
+
+  // 结束状态：ok 长满整圈；fail 闪两下；timeout 停住（颜色由 data-state 决定）
+  function snakeSetState(state) {
+    const st = snakeState;
+    if (!st) return;
+    if (st.timer) {
+      clearInterval(st.timer);
+      st.timer = null;
+    }
+    const reduce = prefersReducedMotion();
+    if (state === 'ok') {
+      if (reduce) {
+        st.len = st.cells.length;
+        snakePaint();
+        return;
+      }
+      st.timer = setInterval(() => {
+        st.len = Math.min(st.cells.length, st.len + SNAKE.growStep);
+        snakePaint();
+        if (st.len >= st.cells.length) {
+          clearInterval(st.timer);
+          st.timer = null;
+        }
+      }, SNAKE.growTick);
+    } else if (state === 'fail' && !reduce) {
+      let n = 0;
+      st.timer = setInterval(() => {
+        n++;
+        st.frame.classList.toggle('blh-snk-off', n % 2 === 1);
+        if (n >= 4) {
+          clearInterval(st.timer);
+          st.timer = null;
+          st.frame.classList.remove('blh-snk-off');
+        }
+      }, 140);
+    }
+  }
+
   function hideQRCode() {
+    snakeStop();
     $("#blh-qr-overlay")?.remove();
   }
 
