@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.2.2
+// @version      3.3.0
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.2.2";
+  const FALLBACK_SCRIPT_VERSION = "3.3.0";
 
   function scriptVersion() {
     try {
@@ -119,23 +119,26 @@
   };
 
   /* ========================================================================
-   * 调试日志：内存环形缓冲 + 控制台 + 面板「日志」页
+   * 调试日志：统一输出到浏览器控制台（带彩色标签）
    * - 新代码：const log = LOG.scope("face"); log.info("消息", 数据对象)
    * - 旧写法 LOG.info("[BiliLive] ...", ...) 记为 app 域
-   * - 写入前统一脱敏：推流码、Cookie、csrf 等被遮蔽；token / v_voucher 只保留前 10 位
+   * - 所有 HTTP 请求由 biliApi 统一记录：请求头、请求体、响应体
+   * - LOG_REDACT = true 时遮蔽推流码、Cookie、csrf、实名信息；调试时改成 false 查看全部
    * ===================================================================== */
 
+  const LOG_REDACT = true;
+
   const LOG = (function () {
-    const MAX_ENTRIES = 600;
     const PREFIX = "[BiliLive] ";
     const HIDDEN_KEYS = new Set([
       "rtmp", "rtmp_backup", "protocols", "protocols_backup", "live_key",
       "sub_session_key", "up_stream_extra", "csrf", "csrf_token", "sessdata",
       "bili_jct", "access_key", "sign", "w_rid", "addr", "new_link",
+      "cookie", "authorization", "card", "realname", "extra", "ip",
     ]);
-    const PARTIAL_KEYS = new Set(["token", "v_voucher", "content"]);
-    const entries = [];
-    const listeners = new Set();
+    const PARTIAL_KEYS = new Set(["token", "v_voucher", "content", "key"]);
+    const SCOPE_COLORS = { http: "#2563eb", face: "#db2777", danmaku: "#7c3aed", cookie: "#0d9488", app: "#6b7280" };
+    const BADGE = "padding:1px 6px;border-radius:2px;font-weight:bold;color:#fff;";
 
     function mask(value) {
       const text = String(value);
@@ -143,6 +146,7 @@
     }
 
     function redact(value, depth = 0) {
+      if (!LOG_REDACT) return value;
       if (value === null || value === undefined || typeof value !== "object") return value;
       if (depth > 6) return "[过深]";
       if (Array.isArray(value)) return value.map((item) => redact(item, depth + 1));
@@ -168,29 +172,17 @@
       }
     }
 
-    const pad = (n, w = 2) => String(n).padStart(w, "0");
-    const stamp = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
-    const line = (e) => `${stamp(e.time)} ${e.level.toUpperCase().padEnd(5)} [${e.scope}] ${e.text}`;
-
     function push(level, scope, args) {
       const list = args.slice();
       if (typeof list[0] === "string" && list[0].startsWith(PREFIX)) list[0] = list[0].slice(PREFIX.length);
-      const entry = { time: new Date(), level, scope, text: list.map(fmt).join(" ") };
-      entries.push(entry);
-      if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
+      const text = list.map(fmt).join(" ");
+      const color = SCOPE_COLORS[scope] || SCOPE_COLORS.app;
+      const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
       try {
-        console[level](`[BiliLive][${scope}]`, entry.text);
+        out.call(console, `%c BiliLive %c ${scope} %c`, `${BADGE}background:#fb7299`, `${BADGE}background:${color}`, "", text);
       } catch (error) {
         /* 控制台不可用时忽略 */
       }
-      listeners.forEach((fn) => {
-        try {
-          fn(entry);
-        } catch (error) {
-          /* 监听器异常不影响主流程 */
-        }
-      });
-      return entry;
     }
 
     function scoped(scope) {
@@ -204,26 +196,6 @@
 
     const root = scoped("app");
     root.scope = scoped;
-    root.entries = () => entries;
-    root.line = line;
-    root.clear = () => {
-      entries.length = 0;
-    };
-    root.subscribe = (fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    };
-    root.text = () => {
-      const head = [
-        `B站推流码获取工具 v${scriptVersion()}`,
-        `UA: ${navigator.userAgent}`,
-        `页面: ${location.href}`,
-        `导出时间: ${new Date().toISOString()}`,
-        "（推流码、Cookie、csrf 已脱敏）",
-        "",
-      ];
-      return head.concat(entries.map(line)).join("\n");
-    };
     return root;
   })();
 
@@ -795,23 +767,6 @@
     }
     .blh-reply-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    /* ---------- 日志页 ---------- */
-    .blh-log-list {
-      height: 260px;
-      overflow-y: auto;
-      padding: 4px 6px;
-      font-family: var(--blh-mono);
-      font-size: 12px;
-      line-height: 1.5;
-      white-space: pre-wrap;
-      word-break: break-all;
-      user-select: text;
-    }
-    .blh-log-line { margin-bottom: 2px; }
-    .blh-log-line.debug { color: var(--muted-foreground); }
-    .blh-log-line.warn { color: var(--primary); }
-    .blh-log-line.error { color: var(--destructive); }
-
     /* ---------- 二维码贪吃蛇边框 ---------- */
     .blh-qr-frame {
       position: relative;
@@ -885,25 +840,22 @@
 
   const httpLog = LOG.scope("http");
 
-  // options：signed 直播姬签名；headers 覆盖默认请求头；logBody 把完整响应记入日志；quiet 轮询用，不记请求/响应摘要
+  // options：signed 直播姬签名；rawBody 已编码好的请求体；headers 覆盖默认请求头；quiet 轮询用，成功时不记录
+  // 每个请求在控制台输出一条：请求头、请求体、响应体
   async function biliApi(url, options = {}) {
-    const { method = "GET", data = null, signed = false, headers = null, logBody = false, quiet = false } = options;
+    const { method = "GET", data = null, signed = false, headers = null, rawBody = null, quiet = false } = options;
     const request = { method, url, headers: { ...REQUEST_HEADERS, ...(headers || {}) } };
-    if (data) {
-      request.data = signed ? appSign(data) : new URLSearchParams(data).toString();
-    }
+    if (rawBody) request.data = rawBody;
+    else if (data) request.data = signed ? appSign(data) : new URLSearchParams(data).toString();
+    const bodyView = request.data ? Object.fromEntries(new URLSearchParams(request.data)) : "(无)";
     const shortUrl = url.replace(/([?&](?:sign|w_rid|access_key)=)[^&]*/g, "$1***");
     const started = Date.now();
-    if (!quiet) {
-      if (data) httpLog.debug(`→ ${method} ${shortUrl}`, { body: data, signed });
-      else httpLog.debug(`→ ${method} ${shortUrl}`);
-    }
 
     let response;
     try {
       response = await gmRequest(request);
     } catch (error) {
-      httpLog.warn(`✗ ${method} ${shortUrl} 请求失败 (${Date.now() - started}ms)`, error);
+      httpLog.warn(`✗ ${method} ${shortUrl} 请求失败 (${Date.now() - started}ms)`, "\n请求头", request.headers, "\n请求体", bodyView, "\n错误", error);
       throw error;
     }
 
@@ -911,13 +863,19 @@
     try {
       json = JSON.parse(response.responseText);
     } catch (error) {
-      httpLog.warn(`✗ ${method} ${shortUrl} 响应解析失败 HTTP ${response.status}`, String(response.responseText || "").slice(0, 300));
+      httpLog.warn(
+        `✗ ${method} ${shortUrl} 响应解析失败 HTTP ${response.status}`,
+        "\n请求头", request.headers, "\n请求体", bodyView, "\n响应体", String(response.responseText || "").slice(0, 2000)
+      );
       throw new Error("接口响应解析失败");
     }
 
-    const summary = `← ${method} ${shortUrl} HTTP ${response.status} code=${json?.code} msg=${json?.message ?? json?.msg ?? ""} (${Date.now() - started}ms)`;
-    if (logBody) httpLog.info(summary, json);
-    else if (!quiet) httpLog.debug(summary);
+    if (!quiet) {
+      httpLog.info(
+        `${method} ${shortUrl} → HTTP ${response.status} code=${json?.code} msg=${json?.message ?? json?.msg ?? ""} (${Date.now() - started}ms)`,
+        "\n请求头", request.headers, "\n请求体", bodyView, "\n响应体", json
+      );
+    }
     return json;
   }
 
@@ -1124,7 +1082,6 @@
     body.appendChild(createConsoleTab());
     body.appendChild(createAudienceTab());
     body.appendChild(createAccountTab());
-    body.appendChild(createLogTab());
     panel.appendChild(body);
 
     makeDraggable(panel, panel.querySelector(".blh-titlebar"));
@@ -1192,14 +1149,8 @@
       text: "观众弹幕",
       onclick: () => switchTab("audience"),
     });
-    const tabLog = el("button", {
-      class: "blh-tab",
-      type: "button",
-      text: "日志",
-      onclick: () => switchTab("log"),
-    });
-    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAudience, tabAccount, tabLog]);
-    bar._tabs = { console: tabConsole, audience: tabAudience, account: tabAccount, log: tabLog };
+    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAudience, tabAccount]);
+    bar._tabs = { console: tabConsole, audience: tabAudience, account: tabAccount };
     return bar;
   }
 
@@ -1209,9 +1160,8 @@
       tabs[key].classList.toggle("blh-active", key === name);
       $(`#blh-tab-${key}`).hidden = key !== name;
     });
-    if (name === "account") loadAndRenderCookies();
+    if (name === "account") loadCookieText();
     if (name === "audience") startAudienceAutoRefresh();
-    if (name === "log") renderLogList();
   }
 
   /* ---------- 推流控制台 Tab ---------- */
@@ -1342,63 +1292,80 @@
 
   function createAccountTab() {
     const tab = el("div", { id: "blh-tab-account", hidden: true });
-    tab.appendChild(el("div", { id: "blh-cookie-list" }));
+    const area = el("textarea", {
+      class: "blh-input",
+      id: "blh-cookie-text",
+      readOnly: true,
+      rows: 7,
+      placeholder: "点击「获取」读取浏览器里的 Cookie",
+      style: "width:100%;box-sizing:border-box;resize:vertical;font-family:var(--blh-mono);line-height:1.5",
+    });
+    const fetchBtn = el("button", {
+      class: "blh-btn half tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      html: `${icon("reload", 12)}<span>获取</span>`,
+      onclick: loadCookieText,
+    });
+    const copyBtn = el("button", {
+      class: "blh-btn half tone-primary pixel-raised pixel-tone-primary",
+      type: "button",
+      html: `${icon("copy", 12)}<span>复制</span>`,
+      onclick: () => {
+        if (!area.value) return showMessage("请先获取 Cookie", true);
+        copyWithButton(area.value, copyBtn);
+      },
+    });
+    tab.appendChild(area);
+    tab.appendChild(el("div", { class: "blh-label", id: "blh-cookie-info", style: "margin:6px 0" }));
+    tab.appendChild(el("div", { class: "blh-btn-row" }, [fetchBtn, copyBtn]));
     return tab;
   }
 
-  async function loadAndRenderCookies() {
-    const list = $("#blh-cookie-list");
-    if (!list) return;
-    list.innerHTML = `<div class="blh-label">正在读取 Cookies…</div>`;
-    const names = ["buvid3", "SESSDATA", "bili_jct"];
-    const values = {};
-    for (const name of names) {
-      values[name] = await getCookie(name);
-    }
-    const missing = names.filter((name) => !values[name]);
-    if (missing.length > 0) {
-      list.innerHTML = `
-        <div class="blh-tip warn" style="margin-top:0">
-          ${icon("warning-box", 14)}
-          <div class="blh-tip-body">缺少 Cookie：${escapeHtml(missing.join("、"))}<br>请先登录 B 站后重试。</div>
-        </div>`;
-      return;
-    }
-    list.innerHTML = "";
-    const cookieString = names.map((name) => `${name}=${values[name]}`).join("; ");
-    list.appendChild(createSecretRow("Cookie（buvid3; SESSDATA; bili_jct）", cookieString));
+  // 读取 bilibili.com 的全部 Cookie；GM_cookie 能读到 HttpOnly（如 SESSDATA），document.cookie 不能
+  // 同时支持 ScriptCat 的函数形式 GM_cookie("list", ...) 和 Tampermonkey 的 GM_cookie.list(...)
+  function getAllCookies() {
+    return new Promise((resolve) => {
+      const fromDocument = () => ({
+        source: "document.cookie",
+        cookies: document.cookie
+          .split("; ")
+          .filter(Boolean)
+          .map((pair) => {
+            const i = pair.indexOf("=");
+            return { name: pair.slice(0, i), value: pair.slice(i + 1) };
+          }),
+      });
+      let list = null;
+      if (typeof GM_cookie === "function") list = (details, cb) => GM_cookie("list", details, cb);
+      else if (typeof GM_cookie !== "undefined" && GM_cookie && typeof GM_cookie.list === "function") {
+        list = (details, cb) => GM_cookie.list(details, cb);
+      }
+      if (!list) return resolve(fromDocument());
+      try {
+        list({ url: "https://www.bilibili.com" }, (items, error) => {
+          if (!error && items && items.length) {
+            resolve({ source: "GM_cookie", cookies: items.map((c) => ({ name: c.name, value: c.value })) });
+          } else {
+            resolve(fromDocument());
+          }
+        });
+      } catch (error) {
+        resolve(fromDocument());
+      }
+    });
   }
 
-  function createSecretRow(label, value) {
-    const input = el("input", {
-      class: "blh-input",
-      type: "password",
-      readonly: true,
-      value,
-      title: label,
-    });
-    const eyeButton = el("button", {
-      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      title: "显示/隐藏",
-      html: icon("eye", 12),
-      onclick: () => {
-        const show = input.type === "password";
-        input.type = show ? "text" : "password";
-        eyeButton.innerHTML = icon(show ? "eye-closed" : "eye", 12);
-      },
-    });
-    const copyButton = el("button", {
-      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      title: `复制 ${label}`,
-      html: icon("copy", 12),
-      onclick: () => copyWithButton(value, copyButton),
-    });
-    return el("div", { class: "blh-field" }, [
-      el("label", { class: "blh-label", html: `${icon("lock", 12)}<span>${escapeHtml(label)}</span>` }),
-      el("div", { class: "blh-secret-row" }, [input, eyeButton, copyButton]),
-    ]);
+  async function loadCookieText() {
+    const area = $("#blh-cookie-text");
+    const info = $("#blh-cookie-info");
+    if (!area || !info) return;
+    info.textContent = "读取中…";
+    const { cookies, source } = await getAllCookies();
+    area.value = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    LOG.scope("cookie").info(`读取 Cookie 来源=${source} 共 ${cookies.length} 条`, { names: cookies.map((c) => c.name) });
+    if (!cookies.length) info.textContent = "没有读到 Cookie，请确认已登录 B 站";
+    else if (source === "document.cookie") info.textContent = `共 ${cookies.length} 条 · document.cookie（读不到 HttpOnly，缺少 SESSDATA）`;
+    else info.textContent = `共 ${cookies.length} 条 · GM_cookie`;
   }
 
   /* ========================================================================
@@ -1421,6 +1388,7 @@
   let danmakuHeartbeat = null;
   let danmakuWanted = false;
   let audienceTimer = null;
+  const danmakuLog = LOG.scope("danmaku");
   let danmakuRoomId = 0; // 弹幕连接用的真实房间号（发送弹幕时复用）
   let replyTarget = null; // { uid, name, dmid }
 
@@ -1586,7 +1554,6 @@
           csrf_token: csrf,
         },
       });
-      LOG.info("[BiliLive] 发送弹幕响应:", res.code, res.message);
       if (res.code === 0) {
         if (input) input.value = "";
         setReplyTarget(null);
@@ -1625,16 +1592,6 @@
     for (let page = 1; page <= maxPages; page++) {
       const query = new URLSearchParams({ ruid, roomId: targetRoomId, page, pageSize }).toString();
       const res = await biliApi(`${API.ONLINE_GOLD_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
-      if (page === 1) {
-        LOG.info(
-          "[BiliLive] getOnlineGoldRank 响应:",
-          res.code,
-          res.message,
-          "onlineNum=",
-          res.data?.onlineNum,
-          res.data ? Object.keys(res.data) : null
-        );
-      }
       if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
       const data = res.data || {};
       if (page === 1 && typeof data.onlineNum === "number") onlineNum = data.onlineNum;
@@ -1713,7 +1670,6 @@
         web_location: "444.8",
       });
       const res = await biliApi(`${API.ONLINE_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
-      LOG.info("[BiliLive] 在线榜响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
       if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
       const items = res.data?.item || [];
       title.textContent = `在线观众 ${res.data?.count ?? items.length}（列表 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
@@ -1792,6 +1748,7 @@
   }
 
   function disconnectDanmaku() {
+    danmakuLog.info("用户断开弹幕连接");
     danmakuWanted = false;
     if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
     danmakuHeartbeat = null;
@@ -1818,7 +1775,6 @@
       if (!realId) throw new Error(info?.message || "无法获取房间信息");
       const query = await encWbi({ id: realId, type: 0, web_location: "444.8" });
       const res = await biliApi(`${API.DANMU_INFO}?${query}`, { headers: LIVE_WEB_HEADERS });
-      LOG.info("[BiliLive] getDanmuInfo 响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
       if (res.code !== 0 || !res.data?.token) {
         throw new Error(`${res.message || "获取弹幕服务器失败"} (${res.code})`);
       }
@@ -1853,7 +1809,10 @@
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     danmakuWs = ws;
-    ws.onopen = () => ws.send(packDanmakuPacket(7, JSON.stringify(auth)));
+    ws.onopen = () => {
+      danmakuLog.info(`WebSocket 已打开，发送认证包 ${url}`, auth);
+      ws.send(packDanmakuPacket(7, JSON.stringify(auth)));
+    };
     ws.onmessage = (event) => {
       handleDanmakuBuffer(new Uint8Array(event.data)).catch((error) => {
         LOG.warn("[BiliLive] 弹幕数据解析失败:", error);
@@ -1862,6 +1821,7 @@
     ws.onerror = () => LOG.warn("[BiliLive] 弹幕 WebSocket 出错");
     ws.onclose = () => {
       if (danmakuWs !== ws) return;
+      danmakuLog.info("WebSocket 已关闭");
       if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
       danmakuHeartbeat = null;
       danmakuWs = null;
@@ -1891,6 +1851,7 @@
         } catch (error) {
           /* 忽略 */
         }
+        danmakuLog.info(`认证应答 code=${code}`);
         if (code === 0) {
           setDanmakuState("已连接", true);
           appendDanmaku("", "已连接弹幕服务器", "sys");
@@ -1942,63 +1903,6 @@
       appendDanmaku(msg.data.uname || "", `赠送 ${msg.data.giftName || "礼物"} x${msg.data.num || 1}`, "gift");
     }
   }
-
-  /* ---------- 日志 Tab ---------- */
-
-  function createLogTab() {
-    const tab = el("div", { id: "blh-tab-log", hidden: true });
-    const copyBtn = el("button", {
-      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      html: `${icon("copy", 12)}<span>复制全部</span>`,
-      onclick: () => copyWithButton(LOG.text(), copyBtn),
-    });
-    const clearBtn = el("button", {
-      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      html: `${icon("close", 12)}<span>清空</span>`,
-      onclick: () => {
-        LOG.clear();
-        renderLogList();
-      },
-    });
-    tab.appendChild(
-      el("div", { class: "blh-aud-head" }, [
-        el("span", { id: "blh-log-title", text: "调试日志" }),
-        el("div", { style: "display:flex;gap:6px" }, [copyBtn, clearBtn]),
-      ])
-    );
-    tab.appendChild(el("div", { class: "blh-log-list pixel-sunken", id: "blh-log-list" }));
-    tab.appendChild(
-      el("div", { class: "blh-label", style: "margin-top:6px", text: "推流码、Cookie、csrf 已脱敏；最多保留最近 600 条" })
-    );
-    return tab;
-  }
-
-  function logLineNode(entry) {
-    return el("div", { class: `blh-log-line ${entry.level}`, text: LOG.line(entry) });
-  }
-
-  function renderLogList() {
-    const list = $("#blh-log-list");
-    if (!list) return;
-    list.innerHTML = "";
-    LOG.entries().forEach((entry) => list.appendChild(logLineNode(entry)));
-    list.scrollTop = list.scrollHeight;
-    const title = $("#blh-log-title");
-    if (title) title.textContent = `调试日志（${LOG.entries().length} 条）`;
-  }
-
-  // 日志页可见时实时追加
-  LOG.subscribe((entry) => {
-    const tab = $("#blh-tab-log");
-    const list = $("#blh-log-list");
-    if (!tab || !list || tab.hidden) return;
-    const stick = list.scrollTop + list.clientHeight >= list.scrollHeight - 8;
-    list.appendChild(logLineNode(entry));
-    while (list.children.length > 600) list.firstChild.remove();
-    if (stick) list.scrollTop = list.scrollHeight;
-  });
 
   /* ---------- 拖动 / 外部点击 ---------- */
 
@@ -2490,23 +2394,25 @@
   }
 
   // 与官方直播姬一致：弹出验证时同步上报一次（尽力而为，失败不影响验证）
+  // 签名只覆盖基础字段（access_key/build/platform/ts/version/appkey），业务字段在签名之后追加（参考 StartLive）
   async function reportFaceRecognition(areaId, message, code, targetRoomId) {
     try {
-      await biliApi(API.REPORT_FACE, {
-        method: "POST",
-        signed: true,
-        logBody: true,
-        data: {
-          area_v2_id: String(areaId || ""),
-          csrf,
-          csrf_token: csrf,
-          face_auth_code: String(code),
-          face_auth_message: message || "",
-          room_id: String(targetRoomId),
-          scene: "startLive",
-          ts: String(Date.now()),
-        },
-      });
+      const { version, build } = await getLivehimeVersion();
+      const body = new URLSearchParams(
+        appSign({ access_key: "", build, platform: "pc_link", ts: String(Math.floor(Date.now() / 1000)), version })
+      );
+      const extra = {
+        area_v2_id: String(areaId || ""),
+        csrf,
+        csrf_token: csrf,
+        face_auth_code: String(code),
+        face_auth_message: message || "",
+        room_id: String(targetRoomId),
+        scene: "startLive",
+      };
+      Object.keys(extra).forEach((key) => body.append(key, extra[key]));
+      body.sort();
+      await biliApi(API.REPORT_FACE, { method: "POST", rawBody: body.toString() });
     } catch (error) {
       faceLog.warn("ReportFaceRecognition 失败（不影响验证）", error);
     }
