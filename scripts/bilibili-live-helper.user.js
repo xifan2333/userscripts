@@ -69,6 +69,9 @@
     FACE_AUTH: `${API_BASE}/xlive/app-blink/v1/preLive/IsUserIdentifiedByFaceAuth`,
     LIVE_VERSION: `${API_BASE}/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion`,
     NAV: "https://api.bilibili.com/x/web-interface/nav",
+    DANMU_INFO: `${API_BASE}/xlive/web-room/v1/index/getDanmuInfo`,
+    ONLINE_RANK: `${API_BASE}/xlive/general-interface/v1/rank/queryContributionRank`,
+    SEND_MSG: `${API_BASE}/msg/send`,
   };
 
   // 直播姬 APP 签名常量（与 bili-live-hime 一致）
@@ -638,6 +641,52 @@
     .blh-qr-box a { color: var(--primary); word-break: break-all; font-size: 12px; }
     .blh-qr-count { font-size: 12px; color: var(--muted-foreground); margin-bottom: 8px; font-family: var(--blh-mono); }
 
+    /* ---------- 观众 / 弹幕 ---------- */
+    .blh-aud-section { margin-bottom: 10px; }
+    .blh-aud-section:last-child { margin-bottom: 0; }
+    .blh-aud-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
+    .blh-aud-list, .blh-dm-list { overflow-y: auto; padding: 4px 6px; font-size: 12px; line-height: 1.7; }
+    .blh-aud-list { max-height: 150px; min-height: 40px; }
+    .blh-dm-list { height: 200px; }
+    .blh-aud-item { display: flex; gap: 6px; align-items: baseline; }
+    .blh-aud-rank { flex: 0 0 22px; color: var(--muted-foreground); font-family: var(--blh-mono); }
+    .blh-aud-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .blh-aud-score { color: var(--muted-foreground); font-family: var(--blh-mono); }
+    .blh-aud-empty { color: var(--muted-foreground); }
+    .blh-dm-line { word-break: break-all; }
+    .blh-dm-name { color: var(--primary); }
+    .blh-dm-line.sys { color: var(--muted-foreground); }
+    .blh-dm-line.gift .blh-dm-name { color: var(--destructive); }
+
+    .blh-dm-line.clickable { cursor: pointer; }
+    .blh-dm-line.clickable:hover { background: var(--muted); }
+    .blh-reply-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 2px 6px;
+      border: 2px solid var(--foreground);
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+      font-size: 12px;
+    }
+    .blh-reply-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* ---------- 确认弹窗 ---------- */
+    .blh-confirm-card { width: 280px; }
+    .blh-confirm-card .blh-confirm-body { margin: 0 0 12px; font-size: 14px; line-height: 1.5; color: var(--popover-foreground); }
+    .blh-confirm-card .blh-confirm-room { font-family: var(--blh-mono); color: var(--destructive); }
+
     [hidden] { display: none !important; }
   `;
 
@@ -659,8 +708,8 @@
   }
 
   async function biliApi(url, options = {}) {
-    const { method = "GET", data = null, signed = false } = options;
-    const request = { method, url, headers: { ...REQUEST_HEADERS } };
+    const { method = "GET", data = null, signed = false, headers = null } = options;
+    const request = { method, url, headers: { ...REQUEST_HEADERS, ...(headers || {}) } };
     if (data) {
       request.data = signed ? appSign(data) : new URLSearchParams(data).toString();
     }
@@ -873,6 +922,7 @@
     // Tab 内容
     const body = el("div", { class: "blh-body" });
     body.appendChild(createConsoleTab());
+    body.appendChild(createAudienceTab());
     body.appendChild(createAccountTab());
     panel.appendChild(body);
 
@@ -935,8 +985,14 @@
       text: "账号凭证",
       onclick: () => switchTab("account"),
     });
-    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAccount]);
-    bar._tabs = { console: tabConsole, account: tabAccount };
+    const tabAudience = el("button", {
+      class: "blh-tab",
+      type: "button",
+      text: "观众弹幕",
+      onclick: () => switchTab("audience"),
+    });
+    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAudience, tabAccount]);
+    bar._tabs = { console: tabConsole, audience: tabAudience, account: tabAccount };
     return bar;
   }
 
@@ -947,6 +1003,7 @@
       $(`#blh-tab-${key}`).hidden = key !== name;
     });
     if (name === "account") loadAndRenderCookies();
+    if (name === "audience") startAudienceAutoRefresh();
   }
 
   /* ---------- 推流控制台 Tab ---------- */
@@ -1077,24 +1134,7 @@
 
   function createAccountTab() {
     const tab = el("div", { id: "blh-tab-account", hidden: true });
-    tab.appendChild(
-      el("div", { class: "blh-tip warn", style: "margin-top:0" }, [
-        el("span", { html: icon("warning-box", 14) }),
-        el("div", {
-          class: "blh-tip-body",
-          text: "Cookie 等同于登录凭证，请勿泄露给他人。默认遮罩显示，点击眼睛可查看。",
-        }),
-      ])
-    );
-    tab.appendChild(el("div", { id: "blh-cookie-list", style: "margin-top:8px" }));
-    const copyAllButton = el("button", {
-      class: "blh-btn wide tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      style: "margin-top:8px",
-      html: `${icon("copy", 12)}<span>复制完整 Cookie 串</span>`,
-      onclick: () => copyFullCookieString(copyAllButton),
-    });
-    tab.appendChild(copyAllButton);
+    tab.appendChild(el("div", { id: "blh-cookie-list" }));
     return tab;
   }
 
@@ -1117,10 +1157,8 @@
       return;
     }
     list.innerHTML = "";
-    names.forEach((name) => {
-      list.appendChild(createSecretRow(name, values[name]));
-    });
-    list._values = values;
+    const cookieString = names.map((name) => `${name}=${values[name]}`).join("; ");
+    list.appendChild(createSecretRow("Cookie（buvid3; SESSDATA; bili_jct）", cookieString));
   }
 
   function createSecretRow(label, value) {
@@ -1155,18 +1193,473 @@
     ]);
   }
 
-  async function copyFullCookieString(button) {
-    const list = $("#blh-cookie-list");
-    const values = list?._values;
-    if (!values || !values.buvid3) {
-      showMessage("请先等待 Cookies 读取完成", true);
+  /* ========================================================================
+   * 在线观众（高能榜）/ 实时弹幕（WebSocket）
+   * ===================================================================== */
+
+  const LIVE_WEB_HEADERS = {
+    origin: "https://live.bilibili.com",
+    referer: "https://live.bilibili.com/",
+  };
+  const WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
+    26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
+    20, 34, 44, 52,
+  ];
+  const DANMAKU_MAX = 200;
+  let wbiKeys = null;
+  let danmakuWs = null;
+  let danmakuHeartbeat = null;
+  let danmakuWanted = false;
+  let audienceTimer = null;
+  let danmakuRoomId = 0; // 弹幕连接用的真实房间号（发送弹幕时复用）
+  let replyTarget = null; // { uid, name, dmid }
+
+  async function getWbiKeys() {
+    if (wbiKeys && Date.now() - wbiKeys.ts < 60 * 60 * 1000) return wbiKeys;
+    const nav = await biliApi(API.NAV);
+    const img = nav?.data?.wbi_img;
+    if (!img?.img_url || !img?.sub_url) throw new Error("无法获取 WBI 密钥");
+    const keyOf = (url) => url.slice(url.lastIndexOf("/") + 1, url.lastIndexOf("."));
+    wbiKeys = { img: keyOf(img.img_url), sub: keyOf(img.sub_url), ts: Date.now() };
+    return wbiKeys;
+  }
+
+  // WBI 签名（与 bili-live-hime 的 encWbi 一致），返回带 w_rid 的 query 串
+  async function encWbi(params) {
+    const { img, sub } = await getWbiKeys();
+    const raw = img + sub;
+    const mixin = WBI_MIXIN_TAB.map((n) => raw[n]).join("").slice(0, 32);
+    const all = { ...params, wts: Math.round(Date.now() / 1000) };
+    const query = Object.keys(all)
+      .sort()
+      .map((key) => {
+        const value = String(all[key]).replace(/[!'()*]/g, "");
+        return `${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+      })
+      .join("&");
+    return `${query}&w_rid=${MD5(query + mixin)}`;
+  }
+
+  function currentRoomTarget() {
+    return $("#blh-room-id")?.value.trim() || String(roomId || "");
+  }
+
+  function createAudienceTab() {
+    const tab = el("div", { id: "blh-tab-audience", hidden: true });
+
+    const refreshBtn = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "刷新在线观众",
+      html: icon("reload", 12),
+      onclick: () => refreshOnlineRank(),
+    });
+    tab.appendChild(
+      el("div", { class: "blh-aud-section" }, [
+        el("div", { class: "blh-aud-head" }, [
+          el("span", { id: "blh-aud-title", text: "在线观众" }),
+          refreshBtn,
+        ]),
+        el("div", { class: "blh-aud-list pixel-sunken", id: "blh-aud-list", text: "点击右上角刷新" }),
+      ])
+    );
+
+    const dmBtn = el("button", {
+      class: "blh-btn sm tone-primary pixel-raised pixel-tone-primary",
+      type: "button",
+      id: "blh-dm-btn",
+      html: `${icon("play", 12)}<span>连接弹幕</span>`,
+      onclick: toggleDanmaku,
+    });
+    tab.appendChild(
+      el("div", { class: "blh-aud-section" }, [
+        el("div", { class: "blh-aud-head" }, [
+          el("span", { id: "blh-dm-status", text: "实时弹幕 · 未连接" }),
+          dmBtn,
+        ]),
+        el("div", { class: "blh-dm-list pixel-sunken", id: "blh-dm-list" }),
+        ...createReplyComposer(),
+      ])
+    );
+    return tab;
+  }
+
+  // 回复 / 发送弹幕输入区：返回 [回复提示条, 输入行]
+  function createReplyComposer() {
+    const label = el("span", { class: "blh-reply-label", id: "blh-reply-label" });
+    const clear = el("button", {
+      class: "blh-icon-btn",
+      type: "button",
+      title: "取消回复",
+      html: icon("close", 12),
+      onclick: () => setReplyTarget(null),
+    });
+    const bar = el("div", { class: "blh-reply-bar", id: "blh-reply-bar", hidden: true }, [label, clear]);
+
+    // 输入框内的按键不要漏给 B 站页面的快捷键
+    const stop = (event) => event.stopPropagation();
+    const input = el("input", {
+      class: "blh-input",
+      id: "blh-reply-input",
+      type: "text",
+      maxLength: 40,
+      placeholder: "发弹幕（点上方弹幕可回复）",
+      onkeydown: (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          sendDanmaku();
+        }
+      },
+      onkeyup: stop,
+      onkeypress: stop,
+    });
+    const send = el("button", {
+      class: "blh-btn sm tone-primary pixel-raised pixel-tone-primary",
+      type: "button",
+      id: "blh-reply-send",
+      text: "发送",
+      onclick: sendDanmaku,
+    });
+    const row = el("div", { class: "blh-secret-row", style: "margin-top:6px;margin-bottom:0" }, [input, send]);
+    return [bar, row];
+  }
+
+  function setReplyTarget(target) {
+    replyTarget = target || null;
+    const bar = $("#blh-reply-bar");
+    const label = $("#blh-reply-label");
+    if (bar) bar.hidden = !replyTarget;
+    if (label && replyTarget) label.textContent = `回复 @${replyTarget.name || replyTarget.uid}`;
+    if (replyTarget) $("#blh-reply-input")?.focus();
+  }
+
+  // 发送弹幕 / 回复弹幕：POST /msg/send（参数参考 PiliPlus 与公开接口文档）
+  async function sendDanmaku() {
+    const input = $("#blh-reply-input");
+    const button = $("#blh-reply-send");
+    const text = input ? input.value.trim() : "";
+    if (!text) return;
+    const target = currentRoomTarget();
+    if (!target) return showMessage("请先填写房间 ID", true);
+    if (!csrf) csrf = (await getCsrfToken()) || "";
+    if (!csrf) return showMessage("无法获取 CSRF 令牌，请确认已登录 B 站", true);
+
+    if (button) button.disabled = true;
+    try {
+      let realId = danmakuRoomId;
+      if (!realId) {
+        const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+        realId = info?.data?.room_id;
+        if (!realId) throw new Error(info?.message || "无法获取房间信息");
+      }
+      const reply = replyTarget;
+      const query = await encWbi({ web_location: "444.8" });
+      const res = await biliApi(`${API.SEND_MSG}?${query}`, {
+        method: "POST",
+        headers: LIVE_WEB_HEADERS,
+        data: {
+          bubble: 0,
+          msg: text,
+          color: 16777215,
+          mode: 1,
+          room_type: 0,
+          jumpfrom: 0,
+          reply_mid: reply ? reply.uid : 0,
+          reply_attr: 0,
+          replay_dmid: reply ? reply.dmid || "" : "",
+          statistics: '{"appId":100,"platform":5}',
+          fontsize: 25,
+          rnd: Math.round(Date.now() / 1000),
+          roomid: realId,
+          csrf,
+          csrf_token: csrf,
+        },
+      });
+      console.info("[BiliLive] 发送弹幕响应:", res.code, res.message);
+      if (res.code === 0) {
+        if (input) input.value = "";
+        setReplyTarget(null);
+        showMessage(reply ? `已回复 @${reply.name || reply.uid}` : "弹幕已发送");
+      } else {
+        showMessage(`发送失败: ${res.message || res.msg || "未知错误"} (${res.code})`, true);
+      }
+    } catch (error) {
+      console.error("[BiliLive] 发送弹幕失败:", error);
+      showMessage(error.message || "发送弹幕失败", true);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function startAudienceAutoRefresh() {
+    refreshOnlineRank();
+    if (audienceTimer) clearInterval(audienceTimer);
+    audienceTimer = setInterval(() => {
+      const visible = $("#blh-tab-audience") && !$("#blh-tab-audience").hidden && panelEl && !panelEl.hidden;
+      if (!visible) {
+        clearInterval(audienceTimer);
+        audienceTimer = null;
+        return;
+      }
+      refreshOnlineRank();
+    }, 30000);
+  }
+
+  async function refreshOnlineRank() {
+    const list = $("#blh-aud-list");
+    const title = $("#blh-aud-title");
+    if (!list || !title) return;
+    const target = currentRoomTarget();
+    if (!target) {
+      list.textContent = "请先在「推流控制台」填写房间 ID";
       return;
     }
-    const cookieString = ["buvid3", "SESSDATA", "bili_jct"]
-      .map((name) => `${name}=${values[name]}`)
-      .join("; ");
-    copyWithButton(cookieString, button);
-    showMessage("完整 Cookie 串已复制");
+    try {
+      const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+      const data = info?.data;
+      if (!data?.uid) throw new Error(info?.message || "无法获取房间信息");
+      const query = await encWbi({
+        ruid: data.uid,
+        room_id: data.room_id,
+        page: 1,
+        page_size: 50,
+        type: "online_rank",
+        switch: "contribution_rank",
+        platform: "web",
+        web_location: "444.8",
+      });
+      const res = await biliApi(`${API.ONLINE_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
+      console.info("[BiliLive] 在线榜响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
+      if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
+      const items = res.data?.item || [];
+      title.textContent = `在线观众（高能榜 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
+      list.innerHTML = "";
+      if (!items.length) {
+        list.appendChild(el("div", { class: "blh-aud-empty", text: "暂无在线观众（未开播或榜单为空）" }));
+        return;
+      }
+      items.forEach((item) => {
+        list.appendChild(
+          el("div", { class: "blh-aud-item" }, [
+            el("span", { class: "blh-aud-rank", text: String(item.rank ?? "") }),
+            el("span", { class: "blh-aud-name", text: item.name || "", title: `UID ${item.uid}` }),
+            el("span", { class: "blh-aud-score", text: item.score !== undefined ? String(item.score) : "" }),
+          ])
+        );
+      });
+    } catch (error) {
+      console.warn("[BiliLive] 在线观众获取失败:", error);
+      list.textContent = `获取失败：${error.message || error}`;
+    }
+  }
+
+  function setDanmakuState(text, active) {
+    const status = $("#blh-dm-status");
+    const button = $("#blh-dm-btn");
+    if (status) status.textContent = `实时弹幕 · ${text}`;
+    if (button) {
+      button.innerHTML = active
+        ? `${icon("stop", 12)}<span>断开</span>`
+        : `${icon("play", 12)}<span>连接弹幕</span>`;
+    }
+  }
+
+  function appendDanmaku(name, text, kind, meta) {
+    const log = $("#blh-dm-list");
+    if (!log) return;
+    const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+    log.appendChild(
+      el("div", {
+        class: `blh-dm-line${kind ? ` ${kind}` : ""}${meta?.uid ? " clickable" : ""}`,
+        title: meta?.uid ? "点击回复" : undefined,
+        onclick: meta?.uid
+          ? () => setReplyTarget({ uid: meta.uid, name: name || "", dmid: meta.dmid || "" })
+          : undefined,
+      }, [
+        el("span", { class: "blh-dm-name", text: name ? `${name}：` : "" }),
+        el("span", { text }),
+      ])
+    );
+    while (log.children.length > DANMAKU_MAX) log.firstChild.remove();
+    if (stick) log.scrollTop = log.scrollHeight;
+  }
+
+  function packDanmakuPacket(op, text) {
+    const body = new TextEncoder().encode(text);
+    const buffer = new ArrayBuffer(16 + body.length);
+    const view = new DataView(buffer);
+    view.setUint32(0, 16 + body.length);
+    view.setUint16(4, 16);
+    view.setUint16(6, 1);
+    view.setUint32(8, op);
+    view.setUint32(12, 1);
+    new Uint8Array(buffer, 16).set(body);
+    return buffer;
+  }
+
+  async function inflateZlib(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function toggleDanmaku() {
+    if (danmakuWs || danmakuWanted) disconnectDanmaku();
+    else await connectDanmaku();
+  }
+
+  function disconnectDanmaku() {
+    danmakuWanted = false;
+    if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
+    danmakuHeartbeat = null;
+    const ws = danmakuWs;
+    danmakuWs = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch (error) {
+        /* 忽略 */
+      }
+    }
+    setDanmakuState("未连接", false);
+  }
+
+  async function connectDanmaku() {
+    const target = currentRoomTarget();
+    if (!target) return showMessage("请先填写房间 ID", true);
+    danmakuWanted = true;
+    setDanmakuState("连接中…", true);
+    try {
+      const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+      const realId = info?.data?.room_id;
+      if (!realId) throw new Error(info?.message || "无法获取房间信息");
+      const query = await encWbi({ id: realId, type: 0, web_location: "444.8" });
+      const res = await biliApi(`${API.DANMU_INFO}?${query}`, { headers: LIVE_WEB_HEADERS });
+      console.info("[BiliLive] getDanmuInfo 响应:", res.code, res.message, res.data ? Object.keys(res.data) : null);
+      if (res.code !== 0 || !res.data?.token) {
+        throw new Error(`${res.message || "获取弹幕服务器失败"} (${res.code})`);
+      }
+      if (!danmakuWanted) return;
+      const host = (res.data.host_list || [])[0];
+      const url = host
+        ? `wss://${host.host}:${host.wss_port || 443}/sub`
+        : "wss://broadcastlv.chat.bilibili.com/sub";
+      danmakuRoomId = Number(realId);
+      const uid = Number(await getCurrentUid()) || 0;
+      const buvid = (await getCookie("buvid3")) || "";
+      const log = $("#blh-dm-list");
+      if (log) log.innerHTML = "";
+      openDanmakuSocket(url, {
+        uid,
+        roomid: Number(realId),
+        protover: 2,
+        buvid,
+        platform: "web",
+        type: 2,
+        key: res.data.token,
+      });
+    } catch (error) {
+      console.error("[BiliLive] 弹幕连接失败:", error);
+      danmakuWanted = false;
+      setDanmakuState("未连接", false);
+      showMessage(error.message || "弹幕连接失败", true);
+    }
+  }
+
+  function openDanmakuSocket(url, auth) {
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    danmakuWs = ws;
+    ws.onopen = () => ws.send(packDanmakuPacket(7, JSON.stringify(auth)));
+    ws.onmessage = (event) => {
+      handleDanmakuBuffer(new Uint8Array(event.data)).catch((error) => {
+        console.warn("[BiliLive] 弹幕数据解析失败:", error);
+      });
+    };
+    ws.onerror = () => console.warn("[BiliLive] 弹幕 WebSocket 出错");
+    ws.onclose = () => {
+      if (danmakuWs !== ws) return;
+      if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
+      danmakuHeartbeat = null;
+      danmakuWs = null;
+      danmakuWanted = false;
+      setDanmakuState("已断开", false);
+      appendDanmaku("", "连接已断开", "sys");
+    };
+  }
+
+  async function handleDanmakuBuffer(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const decoder = new TextDecoder();
+    let offset = 0;
+    while (offset + 16 <= bytes.length) {
+      const len = view.getUint32(offset);
+      const headerLen = view.getUint16(offset + 4);
+      const ver = view.getUint16(offset + 6);
+      const op = view.getUint32(offset + 8);
+      if (len < 16 || offset + len > bytes.length) break;
+      const body = bytes.subarray(offset + headerLen, offset + len);
+      offset += len;
+
+      if (op === 8) {
+        let code = -1;
+        try {
+          code = JSON.parse(decoder.decode(body)).code;
+        } catch (error) {
+          /* 忽略 */
+        }
+        if (code === 0) {
+          setDanmakuState("已连接", true);
+          appendDanmaku("", "已连接弹幕服务器", "sys");
+          if (danmakuHeartbeat) clearInterval(danmakuHeartbeat);
+          const ws = danmakuWs;
+          danmakuHeartbeat = setInterval(() => {
+            if (ws && ws.readyState === 1) ws.send(packDanmakuPacket(2, ""));
+          }, 30000);
+          if (ws) ws.send(packDanmakuPacket(2, ""));
+        } else {
+          appendDanmaku("", `弹幕服务器认证失败 (${code})`, "sys");
+          disconnectDanmaku();
+        }
+      } else if (op === 3) {
+        if (body.length >= 4) {
+          const popularity = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(0);
+          setDanmakuState(`已连接 · 人气 ${popularity}`, true);
+        }
+      } else if (op === 5) {
+        if (ver === 2) {
+          await handleDanmakuBuffer(await inflateZlib(body));
+        } else if (ver === 3) {
+          appendDanmaku("", "服务器返回了 brotli 压缩数据，当前版本暂不支持", "sys");
+        } else {
+          try {
+            handleDanmakuCommand(JSON.parse(decoder.decode(body)));
+          } catch (error) {
+            /* 忽略无法解析的包 */
+          }
+        }
+      }
+    }
+  }
+
+  function handleDanmakuCommand(msg) {
+    const cmd = String(msg?.cmd || "");
+    if (cmd.startsWith("DANMU_MSG")) {
+      const name = msg.info?.[2]?.[1];
+      const text = msg.info?.[1];
+      const senderUid = msg.info?.[2]?.[0];
+      let dmid = "";
+      try {
+        dmid = JSON.parse(msg.info?.[0]?.[15]?.extra || "{}").id_str || "";
+      } catch (error) {
+        /* 取不到弹幕 ID 时仍可按 UID @ 对方 */
+      }
+      if (text) appendDanmaku(name || "", String(text), "", { uid: senderUid, dmid });
+    } else if (cmd === "SEND_GIFT" && msg.data) {
+      appendDanmaku(msg.data.uname || "", `赠送 ${msg.data.giftName || "礼物"} x${msg.data.num || 1}`, "gift");
+    }
   }
 
   /* ---------- 拖动 / 外部点击 ---------- */
@@ -1359,6 +1852,14 @@
     return await getCookie("bili_jct");
   }
 
+  async function getCurrentUid() {
+    const nav = await biliApi(API.NAV);
+    if (!nav || nav.code !== 0 || !nav.data?.mid) return "";
+    return String(nav.data.mid);
+  }
+
+  const FACE_AUTH_PAGE = "https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid=";
+
   async function autoFillRoomIdByAccount(button) {
     const original = button.innerHTML;
     button.disabled = true;
@@ -1514,9 +2015,20 @@
         handleStartLiveSuccess(result.data, title, areaId);
         return;
       }
-      if (result.code === 60024 || result.data?.qr) {
+      console.info("[BiliLive] startLive 响应:", result.code, result.message, result.data ? Object.keys(result.data) : null);
+      if (result.code === 60024 || result.code === 60043 || result.data?.qr) {
+        let qrUrl = result.data?.qr || "";
+        if (result.code === 60043) {
+          // 60043 不带 data.qr，需自行用账号 uid 拼人脸验证页链接（与 bili-live-hime 一致）
+          const uid = await getCurrentUid();
+          if (!uid) {
+            startLiveButton.disabled = false;
+            return showMessage("需要人脸验证，但无法获取账号 UID，请确认已登录", true);
+          }
+          qrUrl = `${FACE_AUTH_PAGE}${uid}`;
+        }
         showMessage("需要人脸验证，请用 B 站客户端扫码");
-        await handleFaceAuth(result.data?.qr, roomId, title, areaId);
+        await handleFaceAuth(qrUrl, roomId, title, areaId, result.code);
         return;
       }
       startLiveButton.disabled = false;
@@ -1548,7 +2060,7 @@
    * 60024 人脸验证（二维码 + 轮询 + 倒计时）
    * ===================================================================== */
 
-  async function handleFaceAuth(qrUrl, targetRoomId, title, areaId) {
+  async function handleFaceAuth(qrUrl, targetRoomId, title, areaId, authCode = 60024) {
     if (!qrUrl) {
       startLiveButton.disabled = false;
       return showMessage("未获取到人脸验证二维码", true);
@@ -1557,7 +2069,7 @@
     showQRCode(qrUrl);
     const data = {
       room_id: targetRoomId,
-      face_auth_code: "60024",
+      face_auth_code: String(authCode),
       csrf_token: csrf,
       csrf,
       visit_id: "",
@@ -1803,12 +2315,17 @@
   function copyWithButton(text, button) {
     GM_setClipboard(text, "text");
     if (!button) return;
-    const original = button.innerHTML;
-    button.innerHTML = icon("check", 12);
-    button.disabled = true;
-    setTimeout(() => {
-      button.innerHTML = original;
-      button.disabled = false;
+    // 连点时保留第一次保存的原始内容，避免把「已复制」状态当成原始内容存下来
+    if (button._copyTimer) clearTimeout(button._copyTimer);
+    else button._copyOrig = button.innerHTML;
+    // 只替换图标；有文字的按钮保留文字位置并改成「已复制」，不禁用、不变淡
+    const hasLabel = Boolean(button.querySelector("span"));
+    button.innerHTML = hasLabel
+      ? `${icon("check", 12)}<span>已复制</span>`
+      : icon("check", 12);
+    button._copyTimer = setTimeout(() => {
+      button.innerHTML = button._copyOrig;
+      button._copyTimer = null;
     }, 1200);
   }
 
@@ -1890,9 +2407,86 @@
     }
   }
 
+  /**
+   * 面板内确认弹窗（Shadow DOM 内，像素风）。返回 Promise<boolean>。
+   * 点击遮罩空白处、按 Esc、点「取消」都视为取消；默认焦点在「取消」。
+   */
+  function confirmDialog({ title, bodyHtml, confirmText = "确定", cancelText = "取消" }) {
+    return new Promise((resolve) => {
+      $("#blh-confirm-overlay")?.remove();
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        overlay.remove();
+        resolve(value);
+      };
+
+      const cancelBtn = el("button", {
+        class: "blh-btn half tone-secondary pixel-raised pixel-tone-secondary",
+        type: "button",
+        text: cancelText,
+        onclick: () => finish(false),
+      });
+      const okBtn = el("button", {
+        class: "blh-btn half tone-destructive pixel-raised pixel-tone-destructive",
+        type: "button",
+        text: confirmText,
+        onclick: () => finish(true),
+      });
+
+      const overlay = el("div", {
+        class: "blh-qr-overlay",
+        id: "blh-confirm-overlay",
+        onclick: (event) => {
+          if (event.target === overlay) finish(false);
+        },
+        onkeydown: (event) => {
+          // 弹窗打开期间不让按键漏到 B 站页面的快捷键
+          event.stopPropagation();
+          if (event.key === "Escape") {
+            event.preventDefault();
+            finish(false);
+          }
+        },
+      }, [
+        el("div", { class: "blh-qr-card blh-confirm-card pixel-raised", "data-slot": "dialog-content", role: "alertdialog" }, [
+          el("h3", { html: `${icon("warning-box", 16)}<span>${escapeHtml(title)}</span>` }),
+          el("p", { class: "blh-confirm-body", html: bodyHtml }),
+          el("div", { class: "blh-btn-row" }, [cancelBtn, okBtn]),
+        ]),
+      ]);
+      rootEl.appendChild(overlay);
+      cancelBtn.focus();
+    });
+  }
+
   async function stopLive() {
     if (!isLiveStarted) return;
-    if (!window.confirm("确定要结束当前直播吗？")) return;
+    const target = String(roomId || $("#blh-room-id")?.value.trim() || "");
+    const confirmed = await confirmDialog({
+      title: "结束直播？",
+      bodyHtml: `房间 <span class="blh-confirm-room">${escapeHtml(target)}</span> 的推流会立即中断。`,
+      confirmText: "结束直播",
+    });
+    if (!confirmed) return;
+
+    const originalHtml = stopLiveButton ? stopLiveButton.innerHTML : "";
+    if (stopLiveButton) {
+      stopLiveButton.disabled = true;
+      stopLiveButton.innerHTML = `${icon("reload", 14)}<span>结束中…</span>`;
+    }
+    try {
+      await doStopLive();
+    } finally {
+      if (stopLiveButton) {
+        stopLiveButton.innerHTML = originalHtml;
+        stopLiveButton.disabled = !(roomId || $("#blh-room-id")?.value.trim());
+      }
+    }
+  }
+
+  async function doStopLive() {
     if (!csrf) csrf = (await getCsrfToken()) || "";
     try {
       const result = await biliApi(API.STOP_LIVE, {
