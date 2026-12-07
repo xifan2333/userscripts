@@ -6,7 +6,7 @@
 
 | 名称 | 版本 | 描述 | 使用文档 | 安装地址 |
 |------|------|------|----------|----------|
-| B站推流码获取工具 | 3.2.0 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、在线观众与实时弹幕（可回复）、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
+| B站推流码获取工具 | 3.2.1 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、在线观众与实时弹幕（可回复）、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
 
 ## 安装方法
 

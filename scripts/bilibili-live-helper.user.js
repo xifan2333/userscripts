@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.2.0
+// @version      3.2.1
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.2.0";
+  const FALLBACK_SCRIPT_VERSION = "3.2.1";
 
   function scriptVersion() {
     try {
@@ -811,6 +811,54 @@
     .blh-log-line.debug { color: var(--muted-foreground); }
     .blh-log-line.warn { color: var(--primary); }
     .blh-log-line.error { color: var(--destructive); }
+
+    /* ---------- 二维码状态边框 ---------- */
+    .blh-qr-frame {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: fit-content;
+      margin: 8px auto;
+      padding: 4px;
+      overflow: hidden;
+      background: var(--muted);
+    }
+    .blh-qr-frame::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 300%;
+      height: 300%;
+      transform: translate(-50%, -50%);
+      background: conic-gradient(from 0deg, transparent 0deg, transparent 240deg, var(--primary) 360deg);
+      animation: blh-qr-spin 1.6s steps(16) infinite;
+    }
+    .blh-qr-frame .blh-qr-box { position: relative; z-index: 1; margin: 0; }
+    .blh-qr-frame[data-state="ok"]::before { animation: none; background: #22c55e; }
+    .blh-qr-frame[data-state="ok"] { animation: blh-qr-flash 0.3s steps(2) 2; }
+    .blh-qr-frame[data-state="fail"]::before { animation: none; background: var(--destructive); }
+    .blh-qr-frame[data-state="timeout"]::before { animation: none; background: var(--muted-foreground); }
+    .blh-qr-frame[data-state="fail"] .blh-qr-box canvas,
+    .blh-qr-frame[data-state="fail"] .blh-qr-box img,
+    .blh-qr-frame[data-state="timeout"] .blh-qr-box canvas,
+    .blh-qr-frame[data-state="timeout"] .blh-qr-box img { filter: grayscale(1); opacity: 0.3; }
+    .blh-qr-label { font-size: 14px; margin-bottom: 8px; }
+    .blh-qr-label[data-state="ok"] { color: #4ade80; }
+    .blh-root[data-mode="light"] .blh-qr-label[data-state="ok"] { color: #15803d; }
+    .blh-qr-label[data-state="fail"] { color: var(--destructive); }
+    @keyframes blh-qr-spin {
+      from { transform: translate(-50%, -50%) rotate(0deg); }
+      to { transform: translate(-50%, -50%) rotate(360deg); }
+    }
+    @keyframes blh-qr-flash {
+      50% { filter: brightness(1.5); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .blh-qr-frame::before { animation: none; background: var(--primary); }
+      .blh-qr-frame[data-state="ok"] { animation: none; }
+    }
 
     /* ---------- 确认弹窗 ---------- */
     .blh-confirm-card { width: 280px; }
@@ -2428,10 +2476,19 @@
   const FACE_REALNAME_URL = "https://www.bilibili.com/h5/risk-control/realname?t=";
   const FACE_POLL_MAX = 120; // 每秒轮询一次
 
-  function faceAuthStop(message, isError = true) {
-    hideQRCode();
+  // qrState：二维码弹窗还开着时用边框状态表达结果并保留弹窗；否则直接关闭
+  function faceAuthStop(message, isError = true, qrState = "") {
+    if (qrState && $("#blh-qr-overlay")) setQRState(qrState);
+    else hideQRCode();
     if (startLiveButton) startLiveButton.disabled = false;
     showMessage(message, isError);
+  }
+
+  // 验证通过：边框变绿并停留约 0.6 秒再关闭
+  async function faceQrSuccess() {
+    setQRState("ok");
+    await faceSleep(600);
+    hideQRCode();
   }
 
   // 与官方直播姬一致：弹出验证时同步上报一次（尽力而为，失败不影响验证）
@@ -2488,7 +2545,6 @@
     let lastBody = "";
     for (let attempt = 0; attempt < FACE_POLL_MAX; attempt++) {
       if (faceAuthCancelled) return faceLog.info("用户已取消（V1）");
-      updateQRCountdown(FACE_POLL_MAX - attempt);
       await faceSleep(1000);
       if (faceAuthCancelled) return faceLog.info("用户已取消（V1）");
       try {
@@ -2500,7 +2556,7 @@
         }
         if (res.code === 0 && res.data?.is_identified) {
           faceLog.info("V1 验证通过，重新开播一次");
-          hideQRCode();
+          await faceQrSuccess();
           showMessage("人脸验证成功，正在重新获取推流码…");
           await retryStartLive(targetRoomId, title, areaId);
           return;
@@ -2510,7 +2566,7 @@
       }
     }
     faceLog.warn("V1 轮询超时");
-    faceAuthStop("人脸验证超时，请重试");
+    faceAuthStop("人脸验证超时，请重试", true, "timeout");
   }
 
   async function faceAuthV2(result, targetRoomId, title, areaId) {
@@ -2551,10 +2607,8 @@
 
     faceLog.info("V2 4/4：轮询 validatePreCheck（status=1 通过，>=2 失败或失效）");
     let lastBody = "";
-    let hint = "";
     for (let attempt = 0; attempt < FACE_POLL_MAX; attempt++) {
       if (faceAuthCancelled) return faceLog.info("用户已取消（V2）");
-      updateQRCountdown(FACE_POLL_MAX - attempt, hint);
       await faceSleep(1000);
       if (faceAuthCancelled) return faceLog.info("用户已取消（V2）");
       let res;
@@ -2575,37 +2629,34 @@
         lastBody = body;
       }
       const status = res?.data?.status;
-      if (typeof status === "number") hint = ` · status=${status}`;
       if (status === 1) {
         faceLog.info("V2 验证通过，重新开播一次");
-        hideQRCode();
+        await faceQrSuccess();
         showMessage("人脸验证通过，正在重新开播…");
         await retryStartLive(targetRoomId, title, areaId);
         return;
       }
       if (typeof status === "number" && status >= 2) {
         faceLog.warn(`验证未通过或二维码失效 status=${status}`, res);
-        return faceAuthStop(`人脸验证未通过或二维码已失效 (status=${status})，请重新开播`);
+        return faceAuthStop(`人脸验证未通过或二维码已失效 (status=${status})，请重新开播`, true, "fail");
       }
     }
     faceLog.warn("V2 轮询超时");
-    faceAuthStop("人脸验证超时，请重试");
+    faceAuthStop("人脸验证超时，请重试", true, "timeout");
   }
 
   function showQRCode(qrUrl, hint = "请使用 B 站客户端扫码完成验证") {
     hideQRCode();
     const qrBox = el("div", { class: "blh-qr-box", id: "blh-qr-box" });
-    const countdown = el("div", {
-      class: "blh-qr-count",
-      id: "blh-qr-countdown",
-      text: "等待扫码…",
-    });
+    const label = el("div", { class: "blh-qr-label", id: "blh-qr-label", "data-state": "wait", text: "等待扫码" });
+    const frame = el("div", { class: "blh-qr-frame", id: "blh-qr-frame", "data-state": "wait" }, [qrBox]);
     const cancel = () => {
-      faceLog.info("用户点击取消，停止人脸验证轮询");
+      const finished = frame.dataset.state !== "wait";
+      faceLog.info(finished ? "关闭人脸验证弹窗" : "用户点击取消，停止人脸验证轮询");
       faceAuthCancelled = true;
       hideQRCode();
       if (startLiveButton) startLiveButton.disabled = false;
-      showMessage("已取消人脸验证", true);
+      if (!finished) showMessage("已取消人脸验证", true);
     };
     const overlay = el("div", {
       class: "blh-qr-overlay",
@@ -2617,11 +2668,12 @@
     const card = el("div", { class: "blh-qr-card pixel-raised", "data-slot": "dialog-content" }, [
       el("h3", { html: `${icon("warning-box", 16)}<span>人脸验证</span>` }),
       el("p", { text: hint }),
-      qrBox,
-      countdown,
+      frame,
+      label,
       el("button", {
         class: "blh-btn tone-destructive pixel-raised pixel-tone-destructive",
         type: "button",
+        id: "blh-qr-cancel",
         text: "取消",
         onclick: cancel,
       }),
@@ -2652,9 +2704,18 @@
     }
   }
 
-  function updateQRCountdown(secondsLeft, extra = "") {
-    const node = $("#blh-qr-countdown");
-    if (node) node.textContent = `轮询中，剩余 ${secondsLeft}s${extra}（点击空白处取消）`;
+  // 二维码边框状态：wait 绕圈 / ok 变绿 / fail 变红 / timeout 变灰；状态码只写日志，不显示
+  function setQRState(state) {
+    const frame = $("#blh-qr-frame");
+    const label = $("#blh-qr-label");
+    const button = $("#blh-qr-cancel");
+    const texts = { wait: "等待扫码", ok: "验证通过", fail: "二维码已失效", timeout: "已超时" };
+    if (frame) frame.dataset.state = state;
+    if (label) {
+      label.dataset.state = state;
+      label.textContent = texts[state] || "";
+    }
+    if (button && state !== "wait") button.textContent = "关闭";
   }
 
   function hideQRCode() {
