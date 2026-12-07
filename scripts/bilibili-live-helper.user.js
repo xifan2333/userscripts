@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      1.14
-// @description  获取第三方推流码
+// @version      3.0.0
+// @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
 // @match        *://*.bilibili.com/*
@@ -14,7 +14,9 @@
 // @grant        GM_setClipboard
 // @grant        GM_notification
 // @grant        GM_cookie
+// @grant        GM_info
 // @connect      api.live.bilibili.com
+// @connect      api.bilibili.com
 // @connect      passport.bilibili.com
 // @connect      bilibili.com
 // @require      https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js
@@ -23,10 +25,23 @@
 // @updateURL    https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js
 // ==/UserScript==
 
+/*
+ * 接口与签名实现参考：
+ *   - Rsplwe/bili-live-hime (GPL-3.0)：直播姬 appkey/sign 签名、startLive/updateRoom 参数
+ *   - SocialSisterYi/bilibili-API-collect：接口字段说明
+ * 界面：
+ *   - pixelcn 0.4.0（像素风 CSS，Shadow DOM 隔离）：https://pixelcn.vercel.app
+ *   - Pixelarticons 1.8.1（24x24 像素图标，内联 SVG）
+ *   - Fusion Pixel 12px 字体（fontsource CDN）
+ */
+
 (function () {
   "use strict";
 
-  // 存储键名常量
+  /* ========================================================================
+   * 常量
+   * ===================================================================== */
+
   const STORAGE_KEYS = {
     LAST_ROOM_ID: "bili_last_roomid",
     DARK_MODE: "bili_dark_mode",
@@ -34,2084 +49,1942 @@
     STREAM_INFO: "streamInfo",
     LAST_GROUP_ID: "bili_last_groupid",
     LAST_AREA_ID: "bili_last_areaid",
-    AREA_LIST_TIME: "bili_area_list_time",
     AREA_LIST: "bili_area_list",
-    USER_MID: "bili_user_mid",
+    AREA_LIST_TIME: "bili_area_list_time",
     LAST_TITLE: "bili_last_title",
+    VERSION_CACHE: "bili_livehime_version",
+    PREV_ADDR: "bili_prev_rtmp_addr",
+    PREV_CODE: "bili_prev_rtmp_code",
+    PANEL_POS: "bili_panel_pos",
   };
 
-  // API URL Constants
-  const API_URL_AREA_LIST =
-    "https://api.live.bilibili.com/room/v1/Area/getList?show_pinyin=1";
-  const API_URL_START_LIVE =
-    "https://api.live.bilibili.com/room/v1/Room/startLive";
-  const API_URL_UPDATE_ROOM =
-    "https://api.live.bilibili.com/room/v1/Room/update";
-  const API_URL_STOP_LIVE =
-    "https://api.live.bilibili.com/room/v1/Room/stopLive";
-  const API_URL_FACE_AUTH =
-    "https://api.live.bilibili.com/xlive/app-blink/v1/preLive/IsUserIdentifiedByFaceAuth";
+  const API_BASE = "https://api.live.bilibili.com";
+  const API = {
+    AREA_LIST: `${API_BASE}/room/v1/Area/getList?show_pinyin=1`,
+    ROOM_INFO: `${API_BASE}/room/v1/Room/get_info?room_id=`,
+    ROOM_ID_BY_UID: `${API_BASE}/room/v2/Room/room_id_by_uid?uid=`,
+    START_LIVE: `${API_BASE}/room/v1/Room/startLive`,
+    STOP_LIVE: `${API_BASE}/room/v1/Room/stopLive`,
+    UPDATE_ROOM: `${API_BASE}/room/v1/Room/update`,
+    FACE_AUTH: `${API_BASE}/xlive/app-blink/v1/preLive/IsUserIdentifiedByFaceAuth`,
+    LIVE_VERSION: `${API_BASE}/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion`,
+    NAV: "https://api.bilibili.com/x/web-interface/nav",
+  };
 
-  // 将 GM_xmlhttpRequest Promise 化
-  function gmRequest(options) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        ...options,
-        onload: resolve,
-        onerror: reject,
-        ontimeout: reject,
-        onabort: reject,
-      });
-    });
+  // 直播姬 APP 签名常量（与 bili-live-hime 一致）
+  const APP_KEY = "aae92bc66f3edfab";
+  const APP_SECRET = "af125a0d5279fd576c1b4418a3e8276d";
+  // 版本接口取不到时的兜底值
+  const FALLBACK_VERSION = "7.63.0.10783";
+  const FALLBACK_BUILD = "10783";
+
+  // pixelcn 像素风 CSS（带 @layer base，只能放 Shadow DOM 里）
+  const PIXELCN_CSS_URL =
+    "https://cdn.jsdelivr.net/npm/pixelcn@0.4.0/dist/pixelcn.css";
+
+  // Fusion Pixel 12px（fontsource CDN，全量字形含中文；@font-face 须声明在 document.head）
+  const FONT_PROPORTIONAL_URL =
+    "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-proportional-sc@5.3.1/files/fusion-pixel-12px-proportional-sc-latin-400-normal.woff2";
+  const FONT_MONO_URL =
+    "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
+
+  const FALLBACK_SCRIPT_VERSION = "3.0.0";
+
+  function scriptVersion() {
+    try {
+      return (
+        (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) ||
+        FALLBACK_SCRIPT_VERSION
+      );
+    } catch (error) {
+      return FALLBACK_SCRIPT_VERSION;
+    }
   }
 
-  // SVG 图标常量
-  const SUN_SVG =
-    '<svg viewBox="0 0 24 24" width="20" height="20"><circle cx="12" cy="12" r="5" fill="#FFD600"/><g stroke="#FFD600" stroke-width="2"><line x1="12" y1="1" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.78" y2="4.22"/></g></svg>';
-  const MOON_SVG =
-    '<svg viewBox="0 0 24 24" width="20" height="20"><path d="M21 12.79A9 9 0 0 1 12.21 3c-.55 0-.66.71-.19.93A7 7 0 1 0 20.07 12c.22.47-.38.74-.87.79z" fill="#888"/></svg>';
-  const CLOSE_SVG =
-    '<svg viewBox="0 0 1024 1024" width="16" height="16"><path d="M512 421.49 331.09 240.58c-24.74-24.74-64.54-24.71-89.28 0.03-24.74 24.74-24.72 64.54 0.03 89.28L422.75 510.8 241.84 691.71c-24.74 24.74-24.72 64.54 0.03 89.33 24.74 24.74 64.54 24.71 89.28-0.03L512 600.1l180.91 180.91c24.74 24.74 64.54 24.71 89.28-0.03 24.74-24.74 24.72-64.54-0.03-89.28L601.25 510.8 782.16 329.89c24.74-24.74 24.72-64.54-0.03-89.33-24.74-24.74-64.54-24.71-89.28 0.03L512 421.49z" fill="#888888"></path></svg>';
-
-  // 插入全局样式表，统一亮暗色模式
-  function insertGlobalStyle() {
-    if (document.getElementById("bili-stream-global-style")) return;
-    const style = document.createElement("style");
-    style.id = "bili-stream-global-style";
-    style.innerHTML = `
-        :root {
-            --bili-bg: rgba(255, 255, 255, 0.8);
-            --bili-fg: #222;
-            --bili-panel-shadow: 0 8px 32px rgba(0,0,0,0.15);
-            --bili-border: rgba(238, 238, 238, 0.6);
-            --bili-input-bg: rgba(255, 255, 255, 0.9);
-            --bili-input-fg: #222;
-            --bili-input-border: rgba(221, 221, 221, 0.8);
-            --bili-tip-bg: rgba(254, 240, 241, 0.9);
-            --bili-tip-fg: #d92b46;
-            --bili-tip-border: #fb7299;
-            --bili-btn-main: #fb7299;
-            --bili-btn-main-hover: #fc8bab;
-            --bili-btn-main-disabled: #bfbfbf;
-            --bili-btn-stop: #ff4b4b;
-            --bili-btn-stop-hover: #d9363e;
-            --bili-btn-stop-disabled: #999;
-            --bili-btn-text: #fff;
-            --bili-title-color: #fb7299;
-            --bili-label-color: #666;
-            --bili-tip-yellow-bg: rgba(255, 251, 230, 0.9);
-            --bili-tip-yellow-border: #faad14;
-            --bili-tip-yellow-fg: #faad14;
-            --bili-tip-green-bg: rgba(230, 255, 237, 0.9);
-            --bili-tip-green-border: #52c41a;
-            --bili-tip-green-fg: #389e0d;
-        }
-        .bili-dark-mode {
-            --bili-bg: rgba(35, 35, 36, 0.8);
-            --bili-fg: #eee;
-            --bili-panel-shadow: 0 8px 32px rgba(0,0,0,0.4);
-            --bili-border: rgba(68, 68, 68, 0.6);
-            --bili-input-bg: rgba(24, 24, 26, 0.9);
-            --bili-input-fg: #eee;
-            --bili-input-border: rgba(68, 68, 68, 0.8);
-            --bili-tip-bg: rgba(45, 35, 38, 0.9);
-            --bili-tip-fg: #ffb6c1;
-            --bili-tip-border: #fb7299;
-            --bili-btn-main: #fb7299;
-            --bili-btn-main-hover: #fc8bab;
-            --bili-btn-main-disabled: #bfbfbf;
-            --bili-btn-stop: #ff4b4b;
-            --bili-btn-stop-hover: #d9363e;
-            --bili-btn-stop-disabled: #999;
-            --bili-btn-text: #fff;
-            --bili-title-color: #fb7299;
-            --bili-label-color: #aaa;
-            --bili-tip-yellow-bg: rgba(58, 45, 26, 0.9);
-            --bili-tip-yellow-border: #faad14;
-            --bili-tip-yellow-fg: #ffd666;
-            --bili-tip-green-bg: rgba(30, 43, 34, 0.9);
-            --bili-tip-green-border: #52c41a;
-            --bili-tip-green-fg: #b7eb8f;
-        }
-        #bili-stream-code-panel {
-            background-color: var(--bili-bg) !important;
-            color: var(--bili-fg) !important;
-            box-shadow: var(--bili-panel-shadow) !important;
-            border-radius: 12px;
-            padding: 12px;
-            font-family: "Microsoft YaHei", sans-serif;
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
-            border: 1px solid var(--bili-border);
-            max-width: 560px;
-        }
-        #bili-result {
-            background-color: var(--bili-bg) !important;
-            color: var(--bili-fg) !important;
-            border: 1px solid var(--bili-border) !important;
-            border-radius: 8px;
-            margin-top: 15px;
-            padding: 10px;
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
-        }
-        .bili-input {
-            background: var(--bili-input-bg) !important;
-            color: var(--bili-input-fg) !important;
-            border: 1px solid var(--bili-input-border) !important;
-            border-radius: 4px;
-            padding: 6px 8px;
-            font-size: 13px;
-            width: 100%;
-            box-sizing: border-box;
-        }
-        .bili-select {
-            background: var(--bili-input-bg) !important;
-            color: var(--bili-input-fg) !important;
-            border: 1px solid var(--bili-input-border) !important;
-            border-radius: 4px;
-            padding: 6px 8px;
-            font-size: 13px;
-            width: 100%;
-            box-sizing: border-box;
-        }
-        #bili-room-id, #bili-title, #server-addr, #stream-code {
-            background: var(--bili-input-bg) !important;
-            color: var(--bili-input-fg) !important;
-            border: 1px solid var(--bili-input-border) !important;
-            border-radius: 4px;
-            padding: 8px;
-            font-size: 14px;
-        }
-        #bili-area-group, #bili-area {
-            background: var(--bili-input-bg) !important;
-            color: var(--bili-input-fg) !important;
-            border: 1px solid var(--bili-input-border) !important;
-            border-radius: 4px;
-            padding: 8px;
-            font-size: 14px;
-        }
-        .bili-important-tip {
-            background-color: var(--bili-tip-bg) !important;
-            color: var(--bili-tip-fg) !important;
-            border-left: 4px solid var(--bili-tip-border) !important;
-            border-radius: 6px;
-            margin-top: 8px;
-            padding: 8px;
-            backdrop-filter: blur(4px);
-            -webkit-backdrop-filter: blur(4px);
-        }
-        .bili-tip-yellow {
-            background: var(--bili-tip-yellow-bg);
-            border-left: 4px solid var(--bili-tip-yellow-border);
-            color: var(--bili-tip-yellow-fg);
-            border-radius: 6px;
-            margin-top: 8px;
-            padding: 8px;
-            backdrop-filter: blur(4px);
-            -webkit-backdrop-filter: blur(4px);
-        }
-        .bili-tip-green {
-            background: var(--bili-tip-green-bg);
-            border-left: 4px solid var(--bili-tip-green-border);
-            color: var(--bili-tip-green-fg);
-            border-radius: 6px;
-            margin-top: 8px;
-            padding: 8px;
-            backdrop-filter: blur(4px);
-            -webkit-backdrop-filter: blur(4px);
-        }
-        #bili-qr-container {
-            background-color: var(--bili-bg) !important;
-            color: var(--bili-fg) !important;
-            border: 1px solid var(--bili-border) !important;
-        }
-        #bili-qr-container h3 {
-            color: var(--bili-title-color) !important;
-        }
-        #bili-qr-container p {
-            color: var(--bili-label-color) !important;
-        }
-        .bili-btn-main {
-            background: var(--bili-btn-main);
-            color: var(--bili-btn-text);
-            border: none;
-            border-radius: 4px;
-            padding: 10px;
-            cursor: pointer;
-            font-size: 14px;
-            transition: background 0.3s, opacity 0.3s;
-        }
-        .bili-btn-main:hover:not(:disabled) {
-            background: var(--bili-btn-main-hover);
-        }
-        .bili-btn-main:disabled {
-            background: var(--bili-btn-main-disabled);
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .bili-btn-stop {
-            background: var(--bili-btn-stop);
-            color: var(--bili-btn-text);
-            border: none;
-            border-radius: 4px;
-            padding: 10px;
-            cursor: pointer;
-            font-size: 14px;
-            transition: background 0.3s, opacity 0.3s;
-        }
-        .bili-btn-stop:hover:not(:disabled) {
-            background: var(--bili-btn-stop-hover);
-        }
-        .bili-btn-stop:disabled {
-            background: var(--bili-btn-stop-disabled);
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .bili-title {
-            color: var(--bili-title-color) !important;
-            font-size: 18px;
-            margin: 0;
-        }
-        .bili-title:hover {
-          opacity: 0.8;
-          text-decoration: underline !important;
-      }
-        .bili-label {
-            color: var(--bili-label-color);
-            font-size: 14px;
-        }
-        .bili-copy-btn {
-            margin-left: 5px;
-            background: var(--bili-btn-main);
-            color: var(--bili-btn-text);
-            border: none;
-            border-radius: 4px;
-            padding: 6px 8px;
-            cursor: pointer;
-            transition: background 0.3s;
-            font-size: 12px;
-            flex-shrink: 0;
-        }
-        .bili-copy-btn:disabled {
-            background: #52c41a;
-            cursor: not-allowed;
-        }
-        .bili-copy-btn:hover:not(:disabled) {
-            background: var(--bili-btn-main-hover);
-        }
-        .bili-message {
-            color: var(--bili-fg);
-            font-size: 15px;
-            margin: 0;
-        }
-        .bili-message-error {
-            color: red;
-        }
-        .bili-status-success {
-            background: #d4edda !important;
-            color: #155724 !important;
-            border: 1px solid #c3e6cb !important;
-        }
-        .bili-status-error {
-            background: #f8d7da !important;
-            color: #721c24 !important;
-            border: 1px solid #f5c6cb !important;
-        }
-        `;
-    document.head.appendChild(style);
-  }
-
-  // 全局变量
-  let roomId = null; // 当前房间ID
-  let csrf = null; // CSRF令牌
-  let startLiveButton = null; // "开始直播"按钮引用
-  let stopLiveButton = null; // "结束直播"按钮引用
-  let editTitleButton = null; // "修改标题"按钮引用
-  let editAreaButton = null; // "修改分区"按钮引用
-  let isLiveStarted = GM_getValue(STORAGE_KEYS.IS_LIVE_STARTED, false); // 直播状态
-  let streamInfo = GM_getValue(STORAGE_KEYS.STREAM_INFO, null); // 推流信息缓存
-
-  // 请求头
-  const headers = {
+  const REQUEST_HEADERS = {
     accept: "application/json, text/plain, */*",
     "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
     "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
     origin: "https://link.bilibili.com",
     referer: "https://link.bilibili.com/p/center/index",
     "user-agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
   };
 
-  // 开始直播数据模板
-  const startData = {
-    room_id: "",
-    platform: "pc_link", //感谢bilibili Z-Lake提供
-    area_v2: "",
-    backup_stream: "0",
-    csrf_token: "",
-    csrf: "",
+  /* ========================================================================
+   * MD5（仅用于直播姬签名，内联实现避免依赖外部 CDN）
+   * ===================================================================== */
+
+  const MD5 = (function () {
+    const SHIFT = [
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14,
+      20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16,
+      23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10,
+      15, 21, 6, 10, 15, 21,
+    ];
+    const TABLE = new Uint32Array(64);
+    for (let i = 0; i < 64; i++) {
+      TABLE[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+    }
+
+    function toHex(a, b, c, d) {
+      const bytes = new Uint8Array(16);
+      const view = new DataView(bytes.buffer);
+      view.setUint32(0, a, true);
+      view.setUint32(4, b, true);
+      view.setUint32(8, c, true);
+      view.setUint32(12, d, true);
+      let out = "";
+      for (let i = 0; i < 16; i++) {
+        out += bytes[i].toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+
+    return function md5(input) {
+      const src =
+        typeof input === "string"
+          ? new TextEncoder().encode(input)
+          : new Uint8Array(input);
+      const len = src.length;
+      const bitLen = len * 8;
+      const total = (((len + 8) >> 6) + 1) * 64;
+      const buf = new Uint8Array(total);
+      buf.set(src);
+      buf[len] = 0x80;
+      const view = new DataView(buf.buffer);
+      view.setUint32(total - 8, bitLen >>> 0, true);
+      view.setUint32(total - 4, Math.floor(bitLen / 4294967296), true);
+
+      let a0 = 0x67452301;
+      let b0 = 0xefcdab89;
+      let c0 = 0x98badcfe;
+      let d0 = 0x10325476;
+      const m = new Uint32Array(16);
+
+      for (let offset = 0; offset < total; offset += 64) {
+        for (let i = 0; i < 16; i++) {
+          m[i] = view.getUint32(offset + i * 4, true);
+        }
+        let a = a0;
+        let b = b0;
+        let c = c0;
+        let d = d0;
+        for (let i = 0; i < 64; i++) {
+          let f;
+          let g;
+          if (i < 16) {
+            f = (b & c) | (~b & d);
+            g = i;
+          } else if (i < 32) {
+            f = (d & b) | (~d & c);
+            g = (5 * i + 1) % 16;
+          } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) % 16;
+          } else {
+            f = c ^ (b | ~d);
+            g = (7 * i) % 16;
+          }
+          const sum = (a + f + TABLE[i] + m[g]) >>> 0;
+          const rot = ((sum << SHIFT[i]) | (sum >>> (32 - SHIFT[i]))) >>> 0;
+          a = d;
+          d = c;
+          c = b;
+          b = (b + rot) >>> 0;
+        }
+        a0 = (a0 + a) >>> 0;
+        b0 = (b0 + b) >>> 0;
+        c0 = (c0 + c) >>> 0;
+        d0 = (d0 + d) >>> 0;
+      }
+      return toHex(a0, b0, c0, d0);
+    };
+  })();
+
+  // 直播姬 APP 签名：参数 + appkey 排序后拼接 sign
+  function appSign(params) {
+    const search = new URLSearchParams();
+    Object.keys(params).forEach((key) => {
+      const value = params[key];
+      if (value === undefined || value === null) return;
+      search.append(key, String(value));
+    });
+    search.append("appkey", APP_KEY);
+    search.sort();
+    const query = search.toString();
+    return `${query}&sign=${MD5(query + APP_SECRET)}`;
+  }
+
+  /* ========================================================================
+   * 像素图标（Pixelarticons 1.8.1，24x24 内联 SVG，MIT）
+   * ===================================================================== */
+
+  const ICON_PATHS = {
+    "device-tv":
+      "M2 20h20V6h-7V4h-2v2h-2V4H9v2H2v14zM9 4V2H7v2h2zm6 0h2V2h-2v2zm5 4v10H4V8h16z",
+    "radio-signal":
+      "M19 2h2v2h-2V2Zm2 14V4h2v12h-2Zm0 0v2h-2v-2h2ZM1 4h2v12H1V4Zm2 12h2v2H3v-2ZM3 4h2V2H3v2Zm2 2h2v8H5V6Zm2 8h2v2H7v-2Zm0-8h2V4H7v2Zm10 0h2v8h-2V6Zm0 0h-2V4h2v2Zm0 8v2h-2v-2h2Zm-6-7h4v6h-2v9h-2v-9H9V7h2Zm0 4h2V9h-2v2Z",
+    play: "M10 20H8V4h2v2h2v3h2v2h2v2h-2v2h-2v3h-2v2z",
+    stop: "M7 7h10v10H7z",
+    sun: "M13 3h-2v2h2V3zm4 2h2v2h-2V5zm-6 6h2v2h-2v-2zm-8 0h2v2H3v-2zm18 0h-2v2h2v-2zM5 5h2v2H5V5zm14 14h-2v-2h2v2zm-8 2h2v-2h-2v2zm-4-2H5v-2h2v2zM9 7h6v2H9V7zm0 8H7V9h2v6zm0 0v2h6v-2h2V9h-2v6H9z",
+    moon: "M6 2h8v2h-2v2h-2V4H6V2ZM4 6V4h2v2H4Zm0 10H2V6h2v10Zm2 2H4v-2h2v2Zm2 2H6v-2h2v2Zm10 0v2H8v-2h10Zm2-2v2h-2v-2h2Zm-2-4h2v4h2v-8h-2v2h-2v2Zm-6 0v2h6v-2h-6Zm-2-2h2v2h-2v-2Zm0 0V6H8v6h2Z",
+    close:
+      "M5 5h2v2H5V5zm4 4H7V7h2v2zm2 2H9V9h2v2zm2 0h-2v2H9v2H7v2H5v2h2v-2h2v-2h2v-2h2v2h2v2h2v2h2v-2h-2v-2h-2v-2h-2v-2zm2-2v2h-2V9h2zm2-2v2h-2V7h2zm0 0V5h2v2h-2z",
+    copy: "M4 2h11v2H6v13H4V2zm4 4h12v16H8V6zm2 2v12h8V8h-8z",
+    check:
+      "M18 6h2v2h-2V6zm-2 4V8h2v2h-2zm-2 2v-2h2v2h-2zm-2 2h2v-2h-2v2zm-2 2h2v-2h-2v2zm-2 0v2h2v-2H8zm-2-2h2v2H6v-2zm0 0H4v-2h2v2z",
+    lock: "M15 2H9v2H7v4H4v14h16V8h-3V4h-2V2zm0 2v4H9V4h6zm-6 6h9v10H6V10h3zm4 3h-2v4h2v-4z",
+    edit: "M18 2h-2v2h-2v2h-2v2h-2v2H8v2H6v2H4v2H2v6h6v-2h2v-2h2v-2h2v-2h2v-2h2v-2h2V8h2V6h-2V4h-2V2zm0 8h-2v2h-2v2h-2v2h-2v2H8v-2H6v-2h2v-2h2v-2h2V8h2V6h2v2h2v2zM6 16H4v4h4v-2H6v-2z",
+    reload:
+      "M16 2h-2v2h2v2H4v2H2v5h2V8h12v2h-2v2h2v-2h2V8h2V6h-2V4h-2V2zM6 20h2v2h2v-2H8v-2h12v-2h2v-5h-2v5H8v-2h2v-2H8v2H6v2H4v2h2v2z",
+    eye: "M8 6h8v2H8V6zm-4 4V8h4v2H4zm-2 2v-2h2v2H2zm0 2v-2H0v2h2zm2 2H2v-2h2v2zm4 2H4v-2h4v2zm8 0v2H8v-2h8zm4-2v2h-4v-2h4zm2-2v2h-2v-2h2zm0-2h2v2h-2v-2zm-2-2h2v2h-2v-2zm0 0V8h-4v2h4zm-10 1h4v4h-4v-4z",
+    "eye-closed":
+      "M0 7h2v2H0V7zm4 4H2V9h2v2zm4 2v-2H4v2H2v2h2v-2h4zm8 0H8v2H6v2h2v-2h8v2h2v-2h-2v-2zm4-2h-4v2h4v2h2v-2h-2v-2zm2-2v2h-2V9h2zm0 0V7h2v2h-2z",
+    "warning-box":
+      "M3 3h16v2H5v14h14v2H3V3zm18 0h-2v18h2V3zM11 15h2v2h-2v-2zm2-8h-2v6h2V7z",
+    "info-box": "M3 3h2v18H3V3zm16 0H5v2h14v14H5v2h16V3h-2zm-8 6h2V7h-2v2zm2 8h-2v-6h2v6z",
+    heart:
+      "M9 2H5v2H3v2H1v6h2v2h2v2h2v2h2v2h2v-2h2v-2h2v-2h2v-2h2v-2h2V6h-2V4h-2V2h-4v2h-2v2h-2V4H9V2zm0 2v2h2v2h2V6h2V4h4v2h2v6h-2v2h-2v2h-2v2h-2v2h-2v-2H9v-2H7v-2H5v-2H3V6h2V4h4z",
+    "chevron-down":
+      "M7 8H5v2h2v2h2v2h2v2h2v-2h2v-2h2v-2h2V8h-2v2h-2v2h-2v2h-2v-2H9v-2H7V8z",
   };
 
-  // 停止直播数据模板
-  const stopData = {
-    room_id: "",
-    platform: "pc_link", //感谢bilibili Z-Lake提供
-    csrf_token: "",
-    csrf: "",
-  };
+  function icon(name, size = 16) {
+    const d = ICON_PATHS[name] || "";
+    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path d="${d}"/></svg>`;
+  }
 
-  // 修改直播标题数据模板
-  const titleData = {
-    room_id: "",
-    platform: "pc_link", //感谢bilibili Z-Lake提供
-    title: "",
-    csrf_token: "",
-    csrf: "",
-  };
+  // select 下拉箭头（chevron-down，CSS mask 用，颜色跟随 currentColor）
+  const CHEVRON_MASK_URL =
+    "url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 8H5v2h2v2h2v2h2v2h2v-2h2v-2h2v-2h2V8h-2v2h-2v2h-2v2h-2v-2H9v-2H7V8z'/%3E%3C/svg%3E\")";
 
-  // 修改直播分区数据模板
-  const areaData = {
-    room_id: "",
-    platform: "pc_link", //感谢bilibili Z-Lake提供
-    area_id: "",
-    csrf_token: "",
-    csrf: "",
-  };
+  /* ========================================================================
+   * 字体（@font-face 声明在 document.head，Shadow DOM 里声明不可靠）
+   * ===================================================================== */
 
-  // 人脸验证数据模板
-  const faceAuthData = {
-    room_id: "",
-    face_auth_code: "60024",
-    csrf_token: "",
-    csrf: "",
-    visit_id: "",
-  };
+  function insertFontFace() {
+    if (document.getElementById("blh-font-face")) return;
+    const style = document.createElement("style");
+    style.id = "blh-font-face";
+    style.textContent = `
+      @font-face {
+        font-family: "Fusion Pixel 12px Proportional SC";
+        src: url("${FONT_PROPORTIONAL_URL}") format("woff2");
+        font-weight: 400;
+        font-style: normal;
+        font-display: swap;
+      }
+      @font-face {
+        font-family: "Fusion Pixel 12px Monospaced SC";
+        src: url("${FONT_MONO_URL}") format("woff2");
+        font-weight: 400;
+        font-style: normal;
+        font-display: swap;
+      }
+    `;
+    document.head.appendChild(style);
+  }
 
-  // 初始化入口
+  /* ========================================================================
+   * Shadow DOM 内自定义样式（pixelcn.css 通过 <link> 另载）
+   * ===================================================================== */
+
+  const SHADOW_CSS = `
+    .blh-root {
+      --blh-font: "Fusion Pixel 12px Proportional SC", "Fusion Pixel 12px Monospaced SC",
+        "Zpix", ui-monospace, "Microsoft YaHei", monospace;
+      --blh-mono: "Fusion Pixel 12px Monospaced SC", "Fusion Pixel 12px Proportional SC",
+        ui-monospace, monospace;
+      font-family: var(--blh-font);
+      font-synthesis: none;
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--foreground);
+      text-rendering: geometricPrecision;
+    }
+    .blh-root *, .blh-root *::before, .blh-root *::after { box-sizing: border-box; }
+    .blh-root svg { display: inline-block; vertical-align: -2px; }
+
+    /* ---------- 悬浮按钮 ---------- */
+    .blh-fab {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 99998;
+      width: 48px;
+      height: 48px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--primary);
+      color: var(--primary-foreground);
+      cursor: pointer;
+      user-select: none;
+    }
+    .blh-fab:active { transform: translate(2px, 2px); box-shadow: none; }
+    .blh-fab-dot {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      width: 10px;
+      height: 10px;
+      background: #3fbf5f;
+      border: 2px solid var(--foreground);
+      display: none;
+    }
+    .blh-fab-dot.blh-on { display: block; }
+
+    /* ---------- 主面板 ---------- */
+    .blh-panel {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 99999;
+      width: 360px;
+      max-width: calc(100vw - 32px);
+      max-height: calc(100vh - 40px);
+      display: flex;
+      flex-direction: column;
+      background: var(--card);
+      color: var(--card-foreground);
+      /* pixel-raised 的投影 reach 约 2~4px，fixed 元素不会被裁切 */
+    }
+    .blh-titlebar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      background: var(--primary);
+      color: var(--primary-foreground);
+      cursor: move;
+      user-select: none;
+      font-size: 14px;
+      letter-spacing: 1px;
+    }
+    .blh-titlebar .blh-ver {
+      font-size: 12px;
+      padding: 0 4px;
+      border: 2px solid currentColor;
+      line-height: 1.3;
+      opacity: 0.85;
+    }
+    .blh-titlebar-actions { margin-left: auto; display: flex; gap: 4px; }
+    .blh-icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      background: transparent;
+      color: inherit;
+      border: 2px solid transparent;
+      cursor: pointer;
+    }
+    .blh-icon-btn:hover { border-color: currentColor; background: rgba(0, 0, 0, 0.15); }
+
+    /* ---------- Tabs ---------- */
+    .blh-tabs { display: flex; background: var(--muted); }
+    .blh-tab {
+      flex: 1;
+      padding: 6px 4px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted-foreground);
+      background: transparent;
+      border: none;
+      border-bottom: 3px solid transparent;
+      cursor: pointer;
+      font-family: var(--blh-font);
+      font-synthesis: none;
+    }
+    .blh-tab.blh-active {
+      color: var(--foreground);
+      background: var(--card);
+      border-bottom-color: var(--primary);
+    }
+
+    /* ---------- 状态区 ---------- */
+    .blh-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 8px;
+      margin-bottom: 0;
+      padding: 5px 8px;
+      background: var(--muted);
+      color: var(--muted-foreground);
+      font-size: 12px;
+      min-height: 30px;
+    }
+    .blh-badge {
+      flex: 0 0 auto;
+      padding: 1px 6px;
+      font-size: 12px;
+      letter-spacing: 1px;
+      border: 2px solid var(--foreground);
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+    }
+    .blh-badge.blh-onair { background: var(--destructive); color: var(--destructive-foreground); }
+    .blh-status-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .blh-status .blh-icon-btn { width: 22px; height: 22px; color: var(--foreground); }
+    .blh-status .blh-icon-btn:hover { border-color: var(--foreground); }
+
+    /* ---------- 消息条 ---------- */
+    .blh-notice {
+      display: none;
+      margin: 6px 8px 0;
+      padding: 5px 8px;
+      border: 2px solid var(--foreground);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .blh-notice.blh-show { display: flex; gap: 5px; align-items: flex-start; }
+    .blh-notice.blh-ok { background: var(--accent); color: var(--accent-foreground); }
+    .blh-notice.blh-err { background: var(--destructive); color: var(--destructive-foreground); }
+    .blh-notice.blh-info { background: var(--secondary); color: var(--secondary-foreground); }
+    .blh-notice svg { flex: 0 0 auto; margin-top: 2px; }
+
+    /* ---------- 主体 ---------- */
+    .blh-body { padding: 8px; overflow-y: auto; }
+    .blh-body::-webkit-scrollbar { width: 10px; }
+    .blh-body::-webkit-scrollbar-track { background: var(--muted); }
+    .blh-body::-webkit-scrollbar-thumb { background: var(--primary); border: 2px solid var(--foreground); }
+
+    .blh-field { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; }
+    .blh-field:last-child { margin-bottom: 0; }
+    .blh-label { color: var(--muted-foreground); font-size: 12px; display: flex; align-items: center; gap: 4px; }
+    .blh-row { display: flex; gap: 6px; align-items: stretch; }
+    .blh-row > .blh-input, .blh-row > .blh-select-wrap { flex: 1; min-width: 0; }
+
+    .blh-input {
+      width: 100%;
+      padding: 5px 7px;
+      font-family: var(--blh-mono);
+      font-synthesis: none;
+      font-size: 12px;
+      color: var(--foreground);
+      background: var(--background);
+      border: 2px solid var(--border);
+      border-radius: 0;
+      outline: none;
+      box-shadow: inset 2px 2px 0 var(--muted);
+    }
+    .blh-input:focus { border-color: var(--ring); }
+    .blh-input[readonly] { color: var(--muted-foreground); }
+    .blh-input::placeholder { color: var(--muted-foreground); opacity: 0.7; }
+
+    .blh-select-wrap { position: relative; }
+    .blh-select-wrap::after {
+      content: "";
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      width: 12px;
+      height: 12px;
+      transform: translateY(-50%);
+      background: currentColor;
+      -webkit-mask: ${CHEVRON_MASK_URL} no-repeat center / contain;
+      mask: ${CHEVRON_MASK_URL} no-repeat center / contain;
+      pointer-events: none;
+    }
+    .blh-select {
+      width: 100%;
+      padding: 5px 24px 5px 7px;
+      font-family: var(--blh-font);
+      font-synthesis: none;
+      font-size: 12px;
+      color: var(--foreground);
+      background: var(--background);
+      border: 2px solid var(--border);
+      border-radius: 0;
+      outline: none;
+      appearance: none;
+      -webkit-appearance: none;
+      box-shadow: inset 2px 2px 0 var(--muted);
+    }
+    .blh-select:focus { border-color: var(--ring); }
+    .blh-select option { background: var(--background); color: var(--foreground); }
+
+    /* ---------- 按钮 ---------- */
+    .blh-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 10px;
+      font-family: var(--blh-font);
+      font-synthesis: none;
+      font-size: 12px;
+      letter-spacing: 0.5px;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .blh-btn.tone-primary { background: var(--primary); color: var(--primary-foreground); }
+    .blh-btn.tone-secondary { background: var(--secondary); color: var(--secondary-foreground); }
+    .blh-btn.tone-destructive { background: var(--destructive); color: var(--destructive-foreground); }
+    .blh-btn:active:not(:disabled) { transform: translate(2px, 2px); box-shadow: none; }
+    .blh-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .blh-btn.wide { width: 100%; }
+    .blh-btn.half { flex: 1; }
+    .blh-btn.sm { padding: 4px 6px; }
+    .blh-btn-row { display: flex; gap: 6px; margin-bottom: 8px; }
+    .blh-btn-row:last-child { margin-bottom: 0; }
+
+    /* ---------- 推流信息 / 凭证 ---------- */
+    .blh-block {
+      margin-top: 8px;
+      padding: 8px;
+      background: var(--background);
+    }
+    .blh-block-title {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin: 0 0 6px;
+      font-size: 12px;
+      letter-spacing: 1px;
+      color: var(--foreground);
+    }
+    .blh-block-title::after {
+      content: "";
+      flex: 1;
+      height: 2px;
+      background: repeating-linear-gradient(90deg, var(--border) 0 3px, transparent 3px 6px);
+    }
+    .blh-proto-tabs { display: flex; gap: 6px; margin-bottom: 6px; }
+    .blh-proto-tab {
+      flex: 1;
+      padding: 3px 4px;
+      font-size: 12px;
+      font-family: var(--blh-mono);
+      text-align: center;
+      cursor: pointer;
+      border: 2px solid var(--border);
+      background: var(--muted);
+      color: var(--muted-foreground);
+    }
+    .blh-proto-tab.blh-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--foreground);
+    }
+    .blh-secret-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 6px; }
+    .blh-secret-row > .blh-input { flex: 1; min-width: 0; }
+
+    .blh-tip {
+      display: flex;
+      gap: 5px;
+      align-items: flex-start;
+      margin-top: 6px;
+      padding: 6px 7px;
+      border: 2px solid var(--foreground);
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    .blh-tip svg { flex: 0 0 auto; margin-top: 2px; }
+    .blh-tip.warn { background: var(--destructive); color: var(--destructive-foreground); }
+    .blh-tip.info { background: var(--secondary); color: var(--secondary-foreground); }
+    .blh-tip-body { flex: 1; min-width: 0; }
+
+    /* ---------- 二维码弹窗 ---------- */
+    .blh-qr-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100001;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.6);
+    }
+    .blh-qr-card {
+      width: 300px;
+      max-width: 92vw;
+      padding: 14px;
+      text-align: center;
+      background: var(--popover);
+      color: var(--popover-foreground);
+    }
+    .blh-qr-card h3 {
+      margin: 0 0 6px;
+      font-size: 16px;
+      letter-spacing: 1px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .blh-qr-card p { margin: 0 0 10px; font-size: 12px; color: var(--muted-foreground); }
+    .blh-qr-box {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 8px auto;
+      padding: 8px;
+      width: 216px;
+      height: 216px;
+      background: #fff;
+      border: 2px solid var(--foreground);
+    }
+    .blh-qr-box a { color: var(--primary); word-break: break-all; font-size: 12px; }
+    .blh-qr-count { font-size: 12px; color: var(--muted-foreground); margin-bottom: 8px; font-family: var(--blh-mono); }
+
+    [hidden] { display: none !important; }
+  `;
+
+  /* ========================================================================
+   * 通用工具
+   * ===================================================================== */
+
+  function gmRequest(options) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        timeout: 20000,
+        ...options,
+        onload: resolve,
+        onerror: reject,
+        ontimeout: () => reject(new Error("请求超时")),
+        onabort: () => reject(new Error("请求已取消")),
+      });
+    });
+  }
+
+  async function biliApi(url, options = {}) {
+    const { method = "GET", data = null, signed = false } = options;
+    const request = { method, url, headers: { ...REQUEST_HEADERS } };
+    if (data) {
+      request.data = signed ? appSign(data) : new URLSearchParams(data).toString();
+    }
+    const response = await gmRequest(request);
+    try {
+      return JSON.parse(response.responseText);
+    } catch (error) {
+      throw new Error("接口响应解析失败");
+    }
+  }
+
+  function notify(text, isError = false) {
+    try {
+      GM_notification({
+        text,
+        title: isError ? "出错啦" : "B站推流码获取工具",
+        timeout: 4000,
+      });
+    } catch (error) {
+      /* 通知失败不影响主流程 */
+    }
+  }
+
+  function getCookie(name) {
+    return new Promise((resolve) => {
+      if (typeof GM_cookie === "function") {
+        GM_cookie("list", { url: "https://www.bilibili.com", name }, (list, error) => {
+          if (!error && list && list.length > 0) {
+            resolve(list[0].value);
+            return;
+          }
+          resolve(readDocumentCookie(name));
+        });
+        return;
+      }
+      resolve(readDocumentCookie(name));
+    });
+  }
+
+  function readDocumentCookie(name) {
+    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
+    return match ? decodeURIComponent(match[1]) : null;
+  }
+
+  function escapeHtml(value) {
+    return String(value === undefined || value === null ? "" : value).replace(
+      /[&<>"']/g,
+      (char) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        }[char])
+    );
+  }
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    Object.keys(props).forEach((key) => {
+      const value = props[key];
+      if (value === undefined || value === null) return;
+      if (key === "class") node.className = value;
+      else if (key === "html") node.innerHTML = value;
+      else if (key === "text") node.textContent = value;
+      else if (key === "style") node.style.cssText = value;
+      else if (key.startsWith("on")) node[key] = value;
+      else if (key.startsWith("data-")) node.setAttribute(key, value);
+      else node[key] = value;
+    });
+    (Array.isArray(children) ? children : [children]).forEach((child) => {
+      if (!child) return;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    });
+    return node;
+  }
+
+  /* ========================================================================
+   * 全局状态
+   * ===================================================================== */
+
+  let host = null; // #bili-live-helper-host
+  let shadow = null;
+  let rootEl = null; // .blh-root（pixelcn 属性挂这里）
+  let panelEl = null;
+  let fabEl = null;
+  let fabDotEl = null;
+  let noticeEl = null;
+
+  let roomId = "";
+  let csrf = "";
+  let isLiveStarted = GM_getValue(STORAGE_KEYS.IS_LIVE_STARTED, false);
+  let streamInfo = GM_getValue(STORAGE_KEYS.STREAM_INFO, null);
+  let areaList = null;
+  let startLiveButton = null;
+  let stopLiveButton = null;
+  let faceAuthCancelled = false;
+
+  const $ = (selector) => (shadow ? shadow.querySelector(selector) : null);
+
+  /* ========================================================================
+   * Shadow DOM 骨架
+   * ===================================================================== */
+
   function init() {
     try {
-      insertGlobalStyle(); // 插入全局样式
-      removeExistingComponents(); // 清理旧组件
-      createUI(); // 创建UI（只创建一次主面板）
-      restoreLiveState(); // 恢复直播状态
+      insertFontFace();
+      buildShadow();
+      restoreLiveState();
     } catch (error) {
-      console.error("B站推流码获取工具初始化失败:", error);
+      console.error("[BiliLive] 初始化失败:", error);
     }
   }
 
-  // 移除已存在的组件
-  function removeExistingComponents() {
-    const existingPanel = document.getElementById("bili-stream-code-panel");
-    if (existingPanel) {
-      // 清理事件监听器
-      if (existingPanel._clickOutsideHandler) {
-        document.removeEventListener(
-          "click",
-          existingPanel._clickOutsideHandler,
-          true
-        );
-      }
-      existingPanel.remove();
-    }
-    const existingButton = document.getElementById("bili-stream-float-button");
-    if (existingButton) existingButton.remove();
-    // 清空按钮引用，防止旧引用干扰
+  function buildShadow() {
+    if (host && document.body.contains(host)) return;
+    removeHost();
+
+    host = el("div", { id: "bili-live-helper-host" });
+    shadow = host.attachShadow({ mode: "open" });
+
+    const link = el("link", { rel: "stylesheet", href: PIXELCN_CSS_URL });
+    const style = el("style", { text: SHADOW_CSS });
+    shadow.appendChild(link);
+    shadow.appendChild(style);
+
+    rootEl = el("div", { class: "blh-root" });
+    rootEl.setAttribute("data-theme", "nintendo");
+    rootEl.setAttribute("data-size", "32");
+    rootEl.setAttribute("data-radius", "sm");
+    rootEl.setAttribute("data-shading", "bevel");
+    rootEl.setAttribute("data-border", "solid");
+    applyColorMode(GM_getValue(STORAGE_KEYS.DARK_MODE, false));
+
+    fabEl = createFab();
+    panelEl = createPanel();
+    rootEl.appendChild(fabEl);
+    rootEl.appendChild(panelEl);
+
+    shadow.appendChild(rootEl);
+    document.body.appendChild(host);
+
+    setupClickOutsideHandler();
+    loadAreaList();
+  }
+
+  function removeHost() {
+    const old = document.getElementById("bili-live-helper-host");
+    if (old) old.remove();
+    host = null;
+    shadow = null;
+    rootEl = null;
+    panelEl = null;
+    fabEl = null;
+    fabDotEl = null;
+    noticeEl = null;
     startLiveButton = null;
     stopLiveButton = null;
-    editTitleButton = null;
-    editAreaButton = null;
   }
 
-  // 创建UI（只创建一次主面板）
-  function createUI() {
-    // 若主面板已存在则不再重复创建
-    if (!document.getElementById("bili-stream-code-panel")) {
-      const panel = createPanel();
-      panel.style.display = "none";
-    }
-    // 浮动按钮可重复创建（防止丢失）
-    createFloatButton();
+  function createFab() {
+    fabDotEl = el("span", { class: `blh-fab-dot${isLiveStarted ? " blh-on" : ""}` });
+    const fab = el("div", {
+      class: "blh-fab pixel-raised pixel-tone-primary",
+      title: "哔哩推流台",
+      html: icon("device-tv", 24),
+      onclick: togglePanel,
+    });
+    fab.appendChild(fabDotEl);
+    return fab;
   }
 
-  // 创建面板
+  /* ========================================================================
+   * 面板
+   * ===================================================================== */
+
   function createPanel() {
-    const panel = document.createElement("div");
-    panel.id = "bili-stream-code-panel";
-    panel.style.cssText = `
-          position: fixed;
-          top: 0;
-          right: 10px;
-          width: 320px;
-          max-height: 100vh;
-          overflow-y: auto;
-          z-index: 10000;
-          display: none;
-      `;
-    // 头部区域
-    const header = createPanelHeader();
-    panel.appendChild(header);
-    // 表单区域
-    const form = createPanelForm();
-    panel.appendChild(form);
-    // 结果区域
-    const resultArea = document.createElement("div");
-    resultArea.id = "bili-result";
-    resultArea.style.cssText = `
-          margin-top: 15px;
-          padding: 10px;
-          border: 1px solid #eee;
-          border-radius: 4px;
-          background-color: #f9f9f9;
-          display: none;
-      `;
-    panel.appendChild(resultArea);
-    document.body.appendChild(panel);
+    const panel = el("div", { class: "blh-panel pixel-raised", hidden: true });
 
-    // 新增：设置点击外部隐藏面板
-    setupClickOutsideHandler(panel);
+    // 位置记忆
+    const savedPos = GM_getValue(STORAGE_KEYS.PANEL_POS);
+    if (savedPos && savedPos.left && savedPos.top) {
+      panel.style.left = savedPos.left;
+      panel.style.top = savedPos.top;
+      panel.style.right = "auto";
+    }
 
+    panel.appendChild(createTitlebar(panel));
+    panel.appendChild(createTabs());
+
+    // 状态区
+    const statusBar = el("div", { class: "blh-status pixel-sunken" }, [
+      el("span", { class: "blh-badge", id: "blh-live-badge", text: "STANDBY" }),
+      el("span", { class: "blh-status-text", id: "blh-status-text", text: "未获取房间信息" }),
+      el("button", {
+        class: "blh-icon-btn",
+        type: "button",
+        title: "刷新房间状态",
+        html: icon("reload", 14),
+        onclick: () => refreshRoomStatus(true),
+      }),
+    ]);
+    panel.appendChild(statusBar);
+
+    // 消息条
+    noticeEl = el("div", { class: "blh-notice", id: "blh-notice" });
+    panel.appendChild(noticeEl);
+
+    // Tab 内容
+    const body = el("div", { class: "blh-body" });
+    body.appendChild(createConsoleTab());
+    body.appendChild(createAccountTab());
+    panel.appendChild(body);
+
+    makeDraggable(panel, panel.querySelector(".blh-titlebar"));
     return panel;
   }
 
-  // 新增：设置点击外部隐藏面板的处理器
-  function setupClickOutsideHandler(panel) {
-    function handleClickOutside(event) {
-      // 只在面板可见时处理
-      if (panel.style.display === "none") return;
+  function createTitlebar(panel) {
+    const modeButton = el("button", {
+      class: "blh-icon-btn",
+      type: "button",
+      title: "切换亮/暗模式",
+      onclick: () => {
+        const next = !GM_getValue(STORAGE_KEYS.DARK_MODE, false);
+        GM_setValue(STORAGE_KEYS.DARK_MODE, next);
+        applyColorMode(next);
+        renderModeButton(modeButton, next);
+      },
+    });
+    renderModeButton(modeButton, GM_getValue(STORAGE_KEYS.DARK_MODE, false));
 
-      // 检查点击目标
-      const floatButton = document.getElementById("bili-stream-float-button");
-      const isClickInPanel = panel.contains(event.target);
-      const isClickOnFloatButton =
-        floatButton && floatButton.contains(event.target);
+    const closeButton = el("button", {
+      class: "blh-icon-btn",
+      type: "button",
+      title: "关闭面板",
+      html: icon("close", 14),
+      onclick: hidePanel,
+    });
 
-      // 点击面板外且不是浮动按钮时隐藏面板
-      if (!isClickInPanel && !isClickOnFloatButton) {
-        panel.style.display = "none";
-      }
-    }
-
-    // 使用捕获阶段监听，确保在其他事件处理器之前执行
-    document.addEventListener("click", handleClickOutside, true);
-
-    // 存储处理器引用，便于清理
-    panel._clickOutsideHandler = handleClickOutside;
+    return el("div", { class: "blh-titlebar" }, [
+      el("span", { html: icon("device-tv", 16) }),
+      el("span", { text: "哔哩推流台" }),
+      el("span", { class: "blh-ver", text: `v${scriptVersion()}` }),
+      el("div", { class: "blh-titlebar-actions" }, [modeButton, closeButton]),
+    ]);
   }
 
-  // 创建面板头部
-  function createPanelHeader() {
-    const header = document.createElement("div");
-    header.style.cssText =
-      "display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;";
-
-    // 标题 - 改为可点击的链接
-    const title = document.createElement("a");
-    title.textContent = "推流码获取";
-    title.className = "bili-title";
-    title.href = "https://github.com/smathsp/UserScript";
-    title.target = "_blank";
-    title.style.cssText = "text-decoration: none; cursor: pointer;";
-    title.title = "访问 GitHub 仓库";
-
-    // 亮暗模式切换按钮
-    const modeBtn = document.createElement("button");
-    modeBtn.id = "bili-mode-toggle";
-    modeBtn.style.cssText =
-      "width: 28px; height: 28px; border: none; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center; margin-left: 8px;";
-    // SVG 图标
-    let isDarkMode = GM_getValue(STORAGE_KEYS.DARK_MODE, false);
-    modeBtn.innerHTML = isDarkMode ? MOON_SVG : SUN_SVG;
-    modeBtn.title = isDarkMode ? "切换为亮色模式" : "切换为暗色模式";
-    modeBtn.onclick = function () {
-      isDarkMode = !isDarkMode;
-      GM_setValue(STORAGE_KEYS.DARK_MODE, isDarkMode);
-      modeBtn.innerHTML = isDarkMode ? MOON_SVG : SUN_SVG;
-      modeBtn.title = isDarkMode ? "切换为亮色模式" : "切换为暗色模式";
-      applyColorMode(isDarkMode);
-    };
-    // 首次渲染时应用模式
-    setTimeout(() => applyColorMode(isDarkMode), 0);
-
-    // 关闭按钮
-    const closeButton = document.createElement("button");
-    closeButton.innerHTML = CLOSE_SVG;
-    closeButton.style.cssText =
-      "width: 24px; height: 24px; border: none; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center;";
-    closeButton.onclick = () => {
-      document.getElementById("bili-stream-code-panel").style.display = "none";
-    };
-
-    // 头部右侧按钮组
-    const rightBtns = document.createElement("div");
-    rightBtns.style.cssText = "display: flex; align-items: center; gap: 4px;";
-    rightBtns.appendChild(modeBtn);
-    rightBtns.appendChild(closeButton);
-
-    header.appendChild(title);
-    header.appendChild(rightBtns);
-    return header;
+  function renderModeButton(button, isDark) {
+    button.innerHTML = icon(isDark ? "sun" : "moon", 14);
+    button.title = isDark ? "切换为亮色模式" : "切换为暗色模式";
   }
 
-  // 亮暗模式应用函数
   function applyColorMode(isDark) {
-    // 只切换 class，不再手动设置 style
-    const root = document.documentElement;
-    if (isDark) {
-      root.classList.add("bili-dark-mode");
-    } else {
-      root.classList.remove("bili-dark-mode");
-    }
+    if (!rootEl) return;
+    // pixelcn：无 data-mode = 暗色主题，data-mode="light" = 亮色
+    if (isDark) rootEl.removeAttribute("data-mode");
+    else rootEl.setAttribute("data-mode", "light");
   }
 
-  // 创建面板表单
-  function createPanelForm() {
-    const form = document.createElement("div");
-    form.style.cssText = "display: flex; flex-direction: column; gap: 10px;";
-
-    // 房间ID输入
-    form.appendChild(createRoomIdInput());
-
-    // 分区选择
-    const areaSelectionElement = createAreaSelection();
-    form.appendChild(areaSelectionElement);
-
-    if (areaSelectionElement.loadAndBindAreaListPromise) {
-      areaSelectionElement.loadAndBindAreaListPromise
-        .then(async () => {
-          await autoFillRoomId();
-        })
-        .catch((error) => {
-          console.error(
-            "Error during area list loading, or in autoFillRoomId:",
-            error
-          );
-          setTimeout(async () => {
-            await autoFillRoomId();
-          }, 300);
-        });
-    } else {
-      console.warn(
-        "loadAndBindAreaListPromise not found, falling back for autoFillRoomId."
-      );
-      setTimeout(async () => {
-        await autoFillRoomId();
-      }, 300);
-    }
-
-    // 标题输入
-    form.appendChild(createTitleInput());
-
-    // 按钮组
-    form.appendChild(createButtonGroup());
-
-    return form;
+  function createTabs() {
+    const tabConsole = el("button", {
+      class: "blh-tab blh-active",
+      type: "button",
+      text: "推流控制台",
+      onclick: () => switchTab("console"),
+    });
+    const tabAccount = el("button", {
+      class: "blh-tab",
+      type: "button",
+      text: "账号凭证",
+      onclick: () => switchTab("account"),
+    });
+    const bar = el("div", { class: "blh-tabs" }, [tabConsole, tabAccount]);
+    bar._tabs = { console: tabConsole, account: tabAccount };
+    return bar;
   }
 
-  // 创建房间ID输入
-  function createRoomIdInput() {
-    const container = document.createElement("div");
-    container.style.cssText =
-      "display: flex; flex-direction: column; gap: 5px;";
-    const label = document.createElement("label");
-    label.textContent = "房间ID:";
-    label.className = "bili-label";
-
-    const input = document.createElement("input");
-    input.type = "text";
-    input.id = "bili-room-id";
-    input.placeholder = "请输入你的房间ID";
-    input.className = "bili-input";
-    // 新增：输入时保存
-    input.addEventListener("blur", function () {
-      GM_setValue(STORAGE_KEYS.LAST_ROOM_ID, input.value.trim());
+  function switchTab(name) {
+    const tabs = $(".blh-tabs")._tabs;
+    Object.keys(tabs).forEach((key) => {
+      tabs[key].classList.toggle("blh-active", key === name);
+      $(`#blh-tab-${key}`).hidden = key !== name;
     });
-
-    container.appendChild(label);
-    container.appendChild(input);
-
-    return container;
+    if (name === "account") loadAndRenderCookies();
   }
 
-  // 创建分区选择
-  function createAreaSelection() {
-    const container = document.createElement("div");
-    container.id = "bili-area-selection-container";
-    container.style.cssText =
-      "display: flex; flex-direction: column; gap: 5px;";
-    const label = document.createElement("label");
-    label.textContent = "直播分区:";
-    label.className = "bili-label";
+  /* ---------- 推流控制台 Tab ---------- */
 
-    // 加载指示器
-    const loading = document.createElement("div");
-    loading.id = "bili-area-loading";
-    loading.textContent = "正在加载分区列表...";
-    loading.style.cssText =
-      "padding: 8px; color: #666; font-size: 14px; text-align: center; cursor: pointer;";
+  function createConsoleTab() {
+    const tab = el("div", { id: "blh-tab-console" });
+    tab.appendChild(createRoomIdField());
+    tab.appendChild(createAreaField());
+    tab.appendChild(createTitleField());
+    tab.appendChild(createActionButtons());
+    tab.appendChild(el("div", { id: "blh-stream-info", hidden: true }));
+    return tab;
+  }
 
-    // 分区组选择器
-    const groupSelect = document.createElement("select");
-    groupSelect.id = "bili-area-group";
-    groupSelect.className = "bili-select";
-    groupSelect.style.cssText = "margin-bottom: 8px; display: none;";
-
-    // 子分区选择器
-    const areaSelect = document.createElement("select");
-    areaSelect.id = "bili-area";
-    areaSelect.className = "bili-select";
-    areaSelect.style.cssText = "display: none;";
-
-    // 统一事件绑定
-    groupSelect.addEventListener("change", function () {
-      const areaList = getCachedAreaList() || [];
-      const selectedIndex = this.options[this.selectedIndex].dataset.index;
-      GM_setValue(STORAGE_KEYS.LAST_GROUP_ID, groupSelect.value);
-      updateAreaSelectors(
-        areaList,
-        Number(selectedIndex),
-        groupSelect,
-        areaSelect
-      );
+  function createRoomIdField() {
+    const input = el("input", {
+      class: "blh-input",
+      id: "blh-room-id",
+      type: "text",
+      placeholder: "请输入房间ID",
+      onblur: () => {
+        const value = input.value.trim();
+        GM_setValue(STORAGE_KEYS.LAST_ROOM_ID, value);
+        roomId = value;
+        updateButtonsForLive(isLiveStarted);
+        refreshRoomStatus();
+      },
     });
-    areaSelect.addEventListener("change", function () {
-      GM_setValue(STORAGE_KEYS.LAST_AREA_ID, areaSelect.value);
-      GM_setValue(STORAGE_KEYS.LAST_GROUP_ID, groupSelect.value);
+
+    const autoFillButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "按当前登录账号自动获取房间号",
+      html: `${icon("reload", 12)}<span>自动获取</span>`,
+      onclick: () => autoFillRoomIdByAccount(autoFillButton),
     });
-    loading.onclick = function () {
-      if (
-        loading.style.color === "rgb(255, 75, 75)" ||
-        loading.style.color === "#ff4b4b"
-      ) {
-        loadAndBindAreaList();
-      }
-    };
 
-    container.appendChild(label);
-    container.appendChild(loading);
-    container.appendChild(groupSelect);
-    container.appendChild(areaSelect);
+    return el("div", { class: "blh-field" }, [
+      el("label", { class: "blh-label", text: "房间ID" }),
+      el("div", { class: "blh-row" }, [input, autoFillButton]),
+    ]);
+  }
 
-    // 合并后的分区刷新函数
-    function updateAreaSelectors(
-      areaList,
-      groupIdx = 0,
-      groupSel = groupSelect,
-      areaSel = areaSelect
-    ) {
-      groupSel.innerHTML = "";
-      areaSel.innerHTML = "";
-      areaList.forEach((group, idx) => {
-        const option = document.createElement("option");
-        option.value = group.id;
-        option.textContent = group.name;
-        option.dataset.index = idx;
-        groupSel.appendChild(option);
-      });
-      // 恢复上次大类
-      const lastGroupId = GM_getValue(STORAGE_KEYS.LAST_GROUP_ID);
-      if (lastGroupId) {
-        for (let i = 0; i < groupSel.options.length; i++) {
-          if (groupSel.options[i].value == lastGroupId) {
-            groupSel.selectedIndex = i;
-            groupIdx = i;
-            break;
-          }
-        }
-      }
-      if (areaList[groupIdx] && areaList[groupIdx].list) {
-        areaList[groupIdx].list.forEach((area) => {
-          const option = document.createElement("option");
-          option.value = area.id;
-          option.textContent = area.name;
-          areaSel.appendChild(option);
-        });
-      }
-      // 恢复上次分区id
-      const lastAreaId = GM_getValue(STORAGE_KEYS.LAST_AREA_ID);
-      if (lastAreaId && areaSel.options.length > 0) {
-        for (let i = 0; i < areaSel.options.length; i++) {
-          if (areaSel.options[i].value == lastAreaId) {
-            areaSel.selectedIndex = i;
-            break;
-          }
-        }
-      }
-      // 显示选择器
-      loading.style.display = "none";
-      groupSel.style.display = "block";
-      areaSel.style.display = "block";
+  function createAreaField() {
+    const groupSelect = el("select", {
+      class: "blh-select",
+      id: "blh-area-group",
+      onchange: () => {
+        const index = Number(groupSelect.selectedOptions[0]?.dataset.index || 0);
+        GM_setValue(STORAGE_KEYS.LAST_GROUP_ID, groupSelect.value);
+        fillAreaOptions(index);
+      },
+    });
+    const areaSelect = el("select", {
+      class: "blh-select",
+      id: "blh-area",
+      onchange: () => GM_setValue(STORAGE_KEYS.LAST_AREA_ID, areaSelect.value),
+    });
+    const loading = el("div", {
+      class: "blh-label",
+      id: "blh-area-loading",
+      text: "正在加载分区列表…",
+    });
+
+    const updateButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      id: "blh-update-area",
+      hidden: true,
+      html: `${icon("edit", 12)}<span>更新分区</span>`,
+      onclick: editLiveArea,
+    });
+
+    return el("div", { class: "blh-field" }, [
+      el("label", { class: "blh-label", text: "直播分区" }),
+      el("div", { class: "blh-select-wrap" }, [groupSelect]),
+      el("div", { class: "blh-row" }, [
+        el("div", { class: "blh-select-wrap" }, [areaSelect]),
+        updateButton,
+      ]),
+      loading,
+    ]);
+  }
+
+  function createTitleField() {
+    const input = el("input", {
+      class: "blh-input",
+      id: "blh-title",
+      type: "text",
+      placeholder: "请输入直播标题",
+      onblur: () => GM_setValue(STORAGE_KEYS.LAST_TITLE, input.value.trim()),
+    });
+    const updateButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      id: "blh-update-title",
+      hidden: true,
+      html: `${icon("edit", 12)}<span>更新标题</span>`,
+      onclick: editLiveTitle,
+    });
+    return el("div", { class: "blh-field" }, [
+      el("label", { class: "blh-label", text: "直播标题" }),
+      el("div", { class: "blh-row" }, [input, updateButton]),
+    ]);
+  }
+
+  function createActionButtons() {
+    startLiveButton = el("button", {
+      class: "blh-btn half tone-primary pixel-raised pixel-tone-primary",
+      type: "button",
+      html: `${icon("play", 14)}<span>获取推流并开播</span>`,
+      onclick: startLive,
+    });
+    stopLiveButton = el("button", {
+      class: "blh-btn half tone-destructive pixel-raised pixel-tone-destructive",
+      type: "button",
+      disabled: true,
+      html: `${icon("stop", 14)}<span>结束直播</span>`,
+      onclick: stopLive,
+    });
+    return el("div", { class: "blh-btn-row", style: "margin-top:10px" }, [
+      startLiveButton,
+      stopLiveButton,
+    ]);
+  }
+
+  /* ---------- 账号凭证 Tab ---------- */
+
+  function createAccountTab() {
+    const tab = el("div", { id: "blh-tab-account", hidden: true });
+    tab.appendChild(
+      el("div", { class: "blh-tip warn", style: "margin-top:0" }, [
+        el("span", { html: icon("warning-box", 14) }),
+        el("div", {
+          class: "blh-tip-body",
+          text: "Cookie 等同于登录凭证，请勿泄露给他人。默认遮罩显示，点击眼睛可查看。",
+        }),
+      ])
+    );
+    tab.appendChild(el("div", { id: "blh-cookie-list", style: "margin-top:8px" }));
+    const copyAllButton = el("button", {
+      class: "blh-btn wide tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      style: "margin-top:8px",
+      html: `${icon("copy", 12)}<span>复制完整 Cookie 串</span>`,
+      onclick: () => copyFullCookieString(copyAllButton),
+    });
+    tab.appendChild(copyAllButton);
+    return tab;
+  }
+
+  async function loadAndRenderCookies() {
+    const list = $("#blh-cookie-list");
+    if (!list) return;
+    list.innerHTML = `<div class="blh-label">正在读取 Cookies…</div>`;
+    const names = ["buvid3", "SESSDATA", "bili_jct"];
+    const values = {};
+    for (const name of names) {
+      values[name] = await getCookie(name);
     }
+    const missing = names.filter((name) => !values[name]);
+    if (missing.length > 0) {
+      list.innerHTML = `
+        <div class="blh-tip warn" style="margin-top:0">
+          ${icon("warning-box", 14)}
+          <div class="blh-tip-body">缺少 Cookie：${escapeHtml(missing.join("、"))}<br>请先登录 B 站后重试。</div>
+        </div>`;
+      return;
+    }
+    list.innerHTML = "";
+    names.forEach((name) => {
+      list.appendChild(createSecretRow(name, values[name]));
+    });
+    list._values = values;
+  }
 
-    // 加载分区数据
-    function loadAndBindAreaList() {
-      return new Promise(async (resolve, reject) => {
-        // 返回 Promise
-        loading.style.display = "block";
-        groupSelect.style.display = "none";
-        areaSelect.style.display = "none";
-        loading.textContent = "正在加载分区列表...";
-        loading.style.color = "#666";
-        const cachedList = getCachedAreaList();
-        if (cachedList) {
-          updateAreaSelectors(cachedList, 0, groupSelect, areaSelect);
-          resolve(); // 解析 Promise
-          return;
-        }
-        try {
-          const response = await gmRequest({
-            method: "GET",
-            url: API_URL_AREA_LIST,
-            headers: headers,
+  function createSecretRow(label, value) {
+    const input = el("input", {
+      class: "blh-input",
+      type: "password",
+      readonly: true,
+      value,
+      title: label,
+    });
+    const eyeButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "显示/隐藏",
+      html: icon("eye", 12),
+      onclick: () => {
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        eyeButton.innerHTML = icon(show ? "eye-closed" : "eye", 12);
+      },
+    });
+    const copyButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: `复制 ${label}`,
+      html: icon("copy", 12),
+      onclick: () => copyWithButton(value, copyButton),
+    });
+    return el("div", { class: "blh-field" }, [
+      el("label", { class: "blh-label", html: `${icon("lock", 12)}<span>${escapeHtml(label)}</span>` }),
+      el("div", { class: "blh-secret-row" }, [input, eyeButton, copyButton]),
+    ]);
+  }
+
+  async function copyFullCookieString(button) {
+    const list = $("#blh-cookie-list");
+    const values = list?._values;
+    if (!values || !values.buvid3) {
+      showMessage("请先等待 Cookies 读取完成", true);
+      return;
+    }
+    const cookieString = ["buvid3", "SESSDATA", "bili_jct"]
+      .map((name) => `${name}=${values[name]}`)
+      .join("; ");
+    copyWithButton(cookieString, button);
+    showMessage("完整 Cookie 串已复制");
+  }
+
+  /* ---------- 拖动 / 外部点击 ---------- */
+
+  function makeDraggable(panel, handle) {
+    let drag = null;
+    handle.addEventListener("mousedown", (event) => {
+      if (event.button !== 0) return;
+      if (event.target.closest("button, a, input, select")) return;
+      const rect = panel.getBoundingClientRect();
+      drag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+      const onMove = (ev) => {
+        if (!drag) return;
+        const x = Math.min(Math.max(ev.clientX - drag.dx, 0), window.innerWidth - 60);
+        const y = Math.min(Math.max(ev.clientY - drag.dy, 0), window.innerHeight - 40);
+        panel.style.left = `${x}px`;
+        panel.style.top = `${y}px`;
+        panel.style.right = "auto";
+      };
+      const onUp = () => {
+        if (drag) {
+          GM_setValue(STORAGE_KEYS.PANEL_POS, {
+            left: panel.style.left,
+            top: panel.style.top,
           });
-          const result = JSON.parse(response.responseText);
-          if (result.code === 0) {
-            cacheAreaList(result.data);
-            updateAreaSelectors(result.data, 0, groupSelect, areaSelect);
-            resolve(); // 解析 Promise
-          } else {
-            console.error("Area list API error:", result);
-            showAreaLoadError();
-            reject(new Error("Failed to load area list")); // 拒绝 Promise
-          }
-        } catch (errorResponse) {
-          console.error("Area list request error:", errorResponse);
-          showAreaLoadError();
-          reject(errorResponse); // 拒绝 Promise
         }
-      });
-    }
-
-    // 将 Promise 附加到容器元素，以便在 createUI 中访问
-    container.loadAndBindAreaListPromise = loadAndBindAreaList();
-    return container;
-  }
-
-  // 创建标题输入
-  function createTitleInput() {
-    const container = document.createElement("div");
-    container.style.cssText =
-      "display: flex; flex-direction: column; gap: 5px;";
-
-    const label = document.createElement("label");
-    label.textContent = "直播标题:";
-    label.className = "bili-label";
-
-    const input = document.createElement("input");
-    input.type = "text";
-    input.id = "bili-title";
-    input.placeholder = "请输入直播标题";
-    input.className = "bili-input";
-    // 新增：输入时保存
-    input.addEventListener("blur", function () {
-      GM_setValue(STORAGE_KEYS.LAST_TITLE, input.value.trim());
+        drag = null;
+        document.removeEventListener("mousemove", onMove, true);
+        document.removeEventListener("mouseup", onUp, true);
+      };
+      document.addEventListener("mousemove", onMove, true);
+      document.addEventListener("mouseup", onUp, true);
+      event.preventDefault();
     });
-
-    container.appendChild(label);
-    container.appendChild(input);
-
-    return container;
   }
 
-  // 创建按钮组
-  function createButtonGroup() {
-    const container = document.createElement("div");
-    container.style.cssText = "display: flex; flex-direction: column; gap: 8px; margin-top: 10px;";
-
-    // 修改按钮组（直播中显示）
-    const editButtonsContainer = document.createElement("div");
-    editButtonsContainer.id = "bili-edit-buttons";
-    editButtonsContainer.style.cssText = "display: none; gap: 8px;";
-
-    // 修改标题按钮
-    editTitleButton = document.createElement("button");
-    editTitleButton.textContent = "修改标题";
-    editTitleButton.className = "bili-btn-main";
-    editTitleButton.style.cssText = "flex: 1; font-size: 13px; padding: 8px;";
-    editTitleButton.onclick = editLiveTitle;
-
-    // 修改分区按钮
-    editAreaButton = document.createElement("button");
-    editAreaButton.textContent = "修改分区";
-    editAreaButton.className = "bili-btn-main";
-    editAreaButton.style.cssText = "flex: 1; font-size: 13px; padding: 8px;";
-    editAreaButton.onclick = editLiveArea;
-
-    editButtonsContainer.appendChild(editTitleButton);
-    editButtonsContainer.appendChild(editAreaButton);
-
-    // 获取Cookies按钮
-    const getCookiesButton = document.createElement("button");
-    getCookiesButton.textContent = "获取Cookies";
-    getCookiesButton.className = "bili-btn-main";
-    getCookiesButton.style.cssText = "width: 100%; font-size: 13px; padding: 8px; margin-top: 5px;";
-    getCookiesButton.onclick = showCookies;
-
-    // 主按钮组
-    const mainButtonsContainer = document.createElement("div");
-    mainButtonsContainer.style.cssText = "display: flex; gap: 10px;";
-
-    // 开始直播按钮
-    startLiveButton = document.createElement("button");
-    startLiveButton.textContent = "获取推流码并开始直播";
-    startLiveButton.className = "bili-btn-main";
-    startLiveButton.style.flex = "1";
-    startLiveButton.onclick = startLive;
-
-    // 结束直播按钮
-    stopLiveButton = document.createElement("button");
-    stopLiveButton.textContent = "结束直播";
-    stopLiveButton.className = "bili-btn-stop";
-    stopLiveButton.style.flex = "1";
-    stopLiveButton.disabled = true;
-    stopLiveButton.onclick = stopLive;
-
-    mainButtonsContainer.appendChild(startLiveButton);
-    mainButtonsContainer.appendChild(stopLiveButton);
-
-    container.appendChild(editButtonsContainer);
-    container.appendChild(mainButtonsContainer);
-    container.appendChild(getCookiesButton);
-
-    return container;
+  function setupClickOutsideHandler() {
+    // Shadow DOM 事件 retarget：用 composedPath 判断点击是否落在 host 内
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (!panelEl || panelEl.hidden || !host) return;
+        const path = event.composedPath ? event.composedPath() : [];
+        if (path.includes(host)) return;
+        hidePanel();
+      },
+      true
+    );
   }
 
-  // 创建浮动按钮
-  function createFloatButton() {
-    const button = document.createElement("div");
-    button.id = "bili-stream-float-button";
-    button.innerHTML =
-      '<svg viewBox="0 0 1024 1024" width="24" height="24"><path d="M718.3 183.7H305.7c-122 0-221 99-221 221v214.6c0 122 99 221 221 221h412.6c122 0 221-99 221-221V404.7c0-122-99-221-221-221z m159.1 435.6c0 87.6-71.5 159.1-159.1 159.1H305.7c-87.6 0-159.1-71.5-159.1-159.1V404.7c0-87.6 71.5-159.1 159.1-159.1h412.6c87.6 0 159.1 71.5 159.1 159.1v214.6z" fill="#FFFFFF"></path><path d="M415.5 532.2v-131c0-7.1 3.8-13.6 10-17.1 6.2-3.5 13.7-3.5 19.9 0l131 75.1c6.2 3.5 10 10.1 10 17.1 0 7.1-3.8 13.6-10 17.1l-131 65.5c-6.2 3.5-13.7 3.5-19.9 0-6.2-3.5-10-10.1-10-17.1v-9.6z" fill="#FFFFFF"></path></svg>';
-    button.style.cssText = `
-            position: fixed;
-            bottom: 20px;
-            right: 20px;
-            width: 48px;
-            height: 48px;
-            border-radius: 50%;
-            background-color: #fb7299;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
-            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
-            z-index: 10001;
-            transition: transform 0.3s;
-        `;
-    button.onmouseover = function () {
-      this.style.transform = "scale(1.1)";
-    };
-    button.onmouseout = function () {
-      this.style.transform = "scale(1)";
-    };
-    button.onclick = togglePanel;
-
-    document.body.appendChild(button);
-    return button;
+  function hidePanel() {
+    if (panelEl) panelEl.hidden = true;
   }
 
-  // 检查实际直播状态
-  async function checkActualLiveStatus() {
-    if (!roomId || !csrf) return;
-
-    try {
-      const response = await gmRequest({
-        method: "POST",
-        url: "https://api.live.bilibili.com/room/v1/Room/get_info",
-        headers: headers,
-        data: new URLSearchParams({ room_id: roomId }).toString(),
-      });
-
-      const result = JSON.parse(response.responseText);
-      if (result.code === 0 && result.data) {
-        const actualLiveStatus = result.data.live_status; // 0=未开播，1=直播中，2=轮播中
-
-        // 检查本地状态与实际状态是否一致
-        if (isLiveStarted && actualLiveStatus !== 1) {
-          // 本地认为在直播，但实际未直播 - 状态不一致
-          console.log("检测到直播状态不一致：本地显示直播中，但服务器显示未直播");
-
-          // 更新本地状态
-          isLiveStarted = false;
-          streamInfo = null;
-          GM_setValue(STORAGE_KEYS.IS_LIVE_STARTED, false);
-          GM_setValue(STORAGE_KEYS.STREAM_INFO, null);
-
-          // 更新UI
-          updateButtonsForLive(false);
-
-          // 清除结果区域或显示提示
-          const resultArea = document.getElementById("bili-result");
-          if (resultArea) {
-            resultArea.innerHTML = `<div class="bili-tip-yellow"><span style="font-weight:bold;">提示：</span>检测到该房间直播已被结束，已自动更新状态</div>`;
-            resultArea.style.display = "block";
-          }
-
-          // 显示通知
-          GM_notification({
-            text: "检测到直播已结束，状态已同步",
-            title: "B站推流码获取工具",
-            timeout: 5000,
-          });
-        } else if (!isLiveStarted && actualLiveStatus === 1) {
-          // 本地认为未直播，但实际在直播 - 可能是其他地方开启的直播
-          console.log("检测到可能存在其他地方开启的直播");
-
-          const resultArea = document.getElementById("bili-result");
-          if (resultArea) {
-            resultArea.innerHTML = `<div class="bili-tip-yellow"><span style="font-weight:bold;">提示：</span>检测到该房间正在直播中，可能是通过其他方式开启的</div>`;
-            resultArea.style.display = "block";
-          }
-        }
-      }
-    } catch (error) {
-      console.error("检查直播状态失败:", error);
-      // 静默失败，不影响正常使用
-    }
-  }
-
-  // 显示/隐藏面板
   async function togglePanel() {
-    const panel = document.getElementById("bili-stream-code-panel");
-    if (!panel) return; // 理论上不会发生
-
-    const isShowing = panel.style.display === "none" || !panel.style.display;
-    panel.style.display = isShowing ? "block" : "none";
-
-    // 如果是显示面板，检查直播状态
-    if (isShowing) {
-      // 延迟一点检查，确保面板已显示
-      setTimeout(() => {
-        checkActualLiveStatus();
-      }, 100);
+    if (!panelEl) return;
+    const willShow = panelEl.hidden;
+    panelEl.hidden = !willShow;
+    if (willShow) {
+      await loadAreaList();
+      await autoFillForm();
+      checkActualLiveStatus();
     }
   }
 
-  // 检查浮动按钮
-  function checkFloatButton() {
-    if (!document.getElementById("bili-stream-float-button")) {
-      createFloatButton();
-    }
-  }
+  /* ========================================================================
+   * 分区列表
+   * ===================================================================== */
 
-  // 显示分区加载错误信息
-  function showAreaLoadError() {
-    const loading = document.getElementById("bili-area-loading");
-    if (loading) {
-      loading.textContent = "无法加载分区列表，请稍后刷新重试";
-      loading.style.color = "#ff4b4b";
-    }
-
-    // 显示通知
-    GM_notification({
-      text: "无法加载直播分区列表，请检查网络连接或登录状态",
-      title: "B站推流码获取工具",
-      timeout: 5000,
-    });
-  }
-
-  // 更新分区选择器
-  function updateAreaSelectors(areaList) {
-    const loading = document.getElementById("bili-area-loading");
-    const groupSelect = document.getElementById("bili-area-group");
-    const areaSelect = document.getElementById("bili-area");
-    // 防止 loading 取不到时报错
-    if (!loading || !groupSelect || !areaSelect) return;
-
-    // 隐藏加载提示
-    loading.style.display = "none";
-
-    // 显示选择器
-    groupSelect.style.display = "block";
-    areaSelect.style.display = "block";
-
-    // 清空选择器
-    groupSelect.innerHTML = "";
-    areaSelect.innerHTML = "";
-
-    // 添加分区大类
-    areaList.forEach((group, index) => {
-      const option = document.createElement("option");
-      option.value = group.id;
-      option.textContent = group.name;
-      option.dataset.index = index;
-      groupSelect.appendChild(option);
-    });
-
-    // 默认显示第一个分区大类的子分区
-    if (areaList.length > 0 && areaList[0].list) {
-      areaList[0].list.forEach((area) => {
-        const option = document.createElement("option");
-        option.value = area.id;
-        option.textContent = area.name;
-        areaSelect.appendChild(option);
-      });
-    }
-
-    // 分区大类变更事件
-    groupSelect.addEventListener("change", function () {
-      const selectedIndex = this.options[this.selectedIndex].dataset.index;
-      const selectedGroup = areaList[selectedIndex];
-
-      // 清空子分区
-      areaSelect.innerHTML = "";
-
-      if (selectedGroup && selectedGroup.list) {
-        selectedGroup.list.forEach((area) => {
-          const option = document.createElement("option");
-          option.value = area.id;
-          option.textContent = area.name;
-          areaSelect.appendChild(option);
-        });
-      }
-    });
-  }
-
-  // 获取缓存的分区列表
   function getCachedAreaList() {
     const timeStamp = GM_getValue(STORAGE_KEYS.AREA_LIST_TIME);
-    if (!timeStamp) return null;
-
-    const now = new Date().getTime();
-    const oneDay = 24 * 60 * 60 * 1000;
-
-    // 超过一天则认为过期
-    if (now - timeStamp > oneDay) return null;
-
-    const listStr = GM_getValue(STORAGE_KEYS.AREA_LIST);
-    if (!listStr) return null;
-
+    const raw = GM_getValue(STORAGE_KEYS.AREA_LIST);
+    if (!timeStamp || !raw) return null;
+    if (Date.now() - timeStamp > 24 * 60 * 60 * 1000) return null;
     try {
-      return JSON.parse(listStr);
-    } catch (e) {
+      return JSON.parse(raw);
+    } catch (error) {
       return null;
     }
   }
 
-  // 缓存分区列表
-  function cacheAreaList(areaList) {
-    GM_setValue(STORAGE_KEYS.AREA_LIST, JSON.stringify(areaList));
-    GM_setValue(STORAGE_KEYS.AREA_LIST_TIME, new Date().getTime());
+  function cacheAreaList(list) {
+    GM_setValue(STORAGE_KEYS.AREA_LIST, JSON.stringify(list));
+    GM_setValue(STORAGE_KEYS.AREA_LIST_TIME, Date.now());
   }
 
-  // 拆分 autoFillRoomId 内部逻辑
-  function getRoomIdFromHistory() {
-    return GM_getValue(STORAGE_KEYS.LAST_ROOM_ID);
+  async function loadAreaList(force = false) {
+    if (areaList && !force) {
+      renderAreaSelectors();
+      return areaList;
+    }
+    const cached = !force && getCachedAreaList();
+    if (cached) {
+      areaList = cached;
+      renderAreaSelectors();
+      return areaList;
+    }
+    const loading = $("#blh-area-loading");
+    if (loading) {
+      loading.style.display = "block";
+      loading.style.color = "";
+      loading.textContent = "正在加载分区列表…";
+    }
+    try {
+      const result = await biliApi(API.AREA_LIST);
+      if (result.code !== 0 || !Array.isArray(result.data)) {
+        throw new Error(result.message || `分区接口返回 ${result.code}`);
+      }
+      areaList = result.data;
+      cacheAreaList(areaList);
+      renderAreaSelectors();
+      return areaList;
+    } catch (error) {
+      console.error("[BiliLive] 分区列表加载失败:", error);
+      if (loading) {
+        loading.textContent = "分区列表加载失败，点击此处重试";
+        loading.style.color = "var(--destructive)";
+        loading.style.cursor = "pointer";
+        loading.onclick = () => loadAreaList(true);
+      }
+      return null;
+    }
   }
 
-  // 获取CSRF令牌 (使用GM_cookie API)
+  function renderAreaSelectors() {
+    const loading = $("#blh-area-loading");
+    const groupSelect = $("#blh-area-group");
+    const areaSelect = $("#blh-area");
+    if (!loading || !groupSelect || !areaSelect || !areaList) return;
+
+    loading.style.display = "none";
+    groupSelect.innerHTML = "";
+    areaList.forEach((group, index) => {
+      const option = el("option", { value: group.id, text: group.name });
+      option.dataset.index = index;
+      groupSelect.appendChild(option);
+    });
+
+    const lastGroupId = GM_getValue(STORAGE_KEYS.LAST_GROUP_ID);
+    let groupIndex = 0;
+    if (lastGroupId) {
+      Array.from(groupSelect.options).forEach((option, index) => {
+        if (String(option.value) === String(lastGroupId)) groupIndex = index;
+      });
+    }
+    groupSelect.selectedIndex = groupIndex;
+    fillAreaOptions(groupIndex);
+  }
+
+  function fillAreaOptions(groupIndex) {
+    const areaSelect = $("#blh-area");
+    if (!areaSelect || !areaList || !areaList[groupIndex]) return;
+    areaSelect.innerHTML = "";
+    (areaList[groupIndex].list || []).forEach((area) => {
+      areaSelect.appendChild(el("option", { value: area.id, text: area.name }));
+    });
+    const lastAreaId = GM_getValue(STORAGE_KEYS.LAST_AREA_ID);
+    if (lastAreaId) {
+      Array.from(areaSelect.options).forEach((option, index) => {
+        if (String(option.value) === String(lastAreaId)) areaSelect.selectedIndex = index;
+      });
+    }
+  }
+
+  /* ========================================================================
+   * 表单回填 / 房间状态
+   * ===================================================================== */
+
+  async function autoFillForm() {
+    const roomInput = $("#blh-room-id");
+    const titleInput = $("#blh-title");
+
+    const savedRoom = streamInfo?.roomId || GM_getValue(STORAGE_KEYS.LAST_ROOM_ID);
+    if (roomInput && !roomInput.value && savedRoom) {
+      roomInput.value = savedRoom;
+    }
+    if (roomInput?.value) roomId = roomInput.value.trim();
+
+    const savedTitle = streamInfo?.title || GM_getValue(STORAGE_KEYS.LAST_TITLE);
+    if (titleInput && !titleInput.value && savedTitle) {
+      titleInput.value = savedTitle;
+    }
+
+    csrf = (await getCsrfToken()) || csrf;
+    updateButtonsForLive(isLiveStarted);
+    refreshRoomStatus();
+  }
+
   async function getCsrfToken() {
     return await getCookie("bili_jct");
   }
 
-  async function autoFillRoomId() {
-    const lastRoomId = GM_getValue(STORAGE_KEYS.LAST_ROOM_ID);
-    const lastAreaId = GM_getValue(STORAGE_KEYS.LAST_AREA_ID);
-    const lastTitle = GM_getValue(STORAGE_KEYS.LAST_TITLE);
-    if (streamInfo && streamInfo.roomId) {
-      document.getElementById("bili-room-id").value = streamInfo.roomId;
-      roomId = streamInfo.roomId;
-      if (document.getElementById("bili-title") && streamInfo.title) {
-        document.getElementById("bili-title").value = streamInfo.title;
-      }
-    } else {
-      // 仅使用历史记录获取房间ID，取消自动获取功能
-      const foundRoomId = getRoomIdFromHistory();
-      if (foundRoomId) {
-        document.getElementById("bili-room-id").value = foundRoomId;
-        roomId = foundRoomId;
-      } else if (lastRoomId) {
-        document.getElementById("bili-room-id").value = lastRoomId;
-        roomId = lastRoomId;
-      }
-    }
-    if (document.getElementById("bili-title") && lastTitle) {
-      document.getElementById("bili-title").value = lastTitle;
-    }
-    // 移除 setTimeout，因为现在依赖 Promise
-    // setTimeout(() => {
-    if (lastAreaId) {
-      const areaSelect = document.getElementById("bili-area");
-      if (areaSelect) {
-        for (let i = 0; i < areaSelect.options.length; i++) {
-          if (areaSelect.options[i].value == lastAreaId) {
-            areaSelect.selectedIndex = i;
-            break;
-          }
-        }
-      }
-    }
-    // }, 500);
-    csrf = await getCsrfToken();
-  }
-
-  // 恢复直播状态
-  function restoreLiveState() {
-    if (isLiveStarted && streamInfo) {
-      setTimeout(() => {
-        const panel = document.getElementById("bili-stream-code-panel");
-        if (panel) {
-          // 更新按钮状态
-          updateButtonsForLive(true);
-          // 恢复推流信息
-          restoreStreamInfo();
-        }
-      }, 500);
-    }
-  }
-
-  // 推流信息区输入框和按钮也用 class
-  function restoreStreamInfo() {
-    if (!streamInfo) return;
-    const resultArea = document.getElementById("bili-result");
-    if (!resultArea) return;
-    const rtmpAddr = streamInfo.rtmpAddr;
-    const rtmpCode = streamInfo.rtmpCode;
-
-    const resultHTML = `
-            <div style="display: flex; flex-direction: column; gap: 8px;">
-                <h3 class="bili-title" style="font-size: 16px;">推流信息 (进行中)</h3>
-                <div>
-                    <p style="margin: 0; font-weight: bold;">服务器地址:</p>
-                    <div style="display: flex; align-items: center; margin-bottom: 8px;">
-                        <input id="server-addr" readonly value="${rtmpAddr}" title="${rtmpAddr}" class="bili-input" />
-                        <button id="copy-addr" class="bili-copy-btn">复制</button>
-                    </div>
-                    <p style="margin: 0; font-weight: bold;">推流码:</p>
-                    <div style="display: flex; align-items: center;">
-                        <input id="stream-code" readonly value="${rtmpCode}" title="${rtmpCode}" class="bili-input" />
-                        <button id="copy-code" class="bili-copy-btn">复制</button>
-                    </div>
-                </div>
-                <div class="bili-important-tip">
-                    <p style="margin: 0; font-weight: bold;">重要提示:</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">1. 长时间无信号会自动关闭直播</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">2. 推流码如果变动会有提示</p>
-                </div>
-            </div>
-        `;
-
-    resultArea.innerHTML = resultHTML;
-    resultArea.style.display = "block";
-    // 添加复制按钮事件
-    const copyAddrBtn = document.getElementById("copy-addr");
-    if (copyAddrBtn) {
-      copyAddrBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpAddr, copyAddrBtn);
-      });
-    }
-    const copyCodeBtn = document.getElementById("copy-code");
-    if (copyCodeBtn) {
-      copyCodeBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpCode, copyCodeBtn);
-      });
-    }
-    // 新增：推流信息区插入后，重新应用颜色模式
-    const isDarkMode = GM_getValue("bili_dark_mode", false);
-    applyColorMode(isDarkMode);
-  }
-
-  // 更新按钮状态（开始/结束直播）
-  function updateButtonsForLive(isLive) {
-    if (startLiveButton) {
-      startLiveButton.disabled = isLive;
-    }
-    if (stopLiveButton) {
-      stopLiveButton.disabled = !(roomId && String(roomId).trim() !== "");
-    }
-    
-    // 控制修改按钮的显示
-    const editButtonsContainer = document.getElementById("bili-edit-buttons");
-    if (editButtonsContainer) {
-      if (isLive) {
-        editButtonsContainer.style.display = "flex";
-      } else {
-        editButtonsContainer.style.display = "none";
-      }
-    }
-  }
-
-  // 恢复直播状态
-  function restoreLiveState() {
-    if (isLiveStarted && streamInfo) {
-      setTimeout(() => {
-        const panel = document.getElementById("bili-stream-code-panel");
-        if (panel) {
-          // 更新按钮状态
-          updateButtonsForLive(true);
-          // 恢复推流信息
-          restoreStreamInfo();
-        }
-      }, 500);
-    }
-  }
-
-  // 推流信息区输入框和按钮也用 class
-  function restoreStreamInfo() {
-    if (!streamInfo) return;
-    const resultArea = document.getElementById("bili-result");
-    if (!resultArea) return;
-    const rtmpAddr = streamInfo.rtmpAddr;
-    const rtmpCode = streamInfo.rtmpCode;
-
-    const resultHTML = `
-            <div style="display: flex; flex-direction: column; gap: 8px;">
-                <h3 class="bili-title" style="font-size: 16px;">推流信息 (进行中)</h3>
-                <div>
-                    <p style="margin: 0; font-weight: bold;">服务器地址:</p>
-                    <div style="display: flex; align-items: center; margin-bottom: 8px;">
-                        <input id="server-addr" readonly value="${rtmpAddr}" title="${rtmpAddr}" class="bili-input" />
-                        <button id="copy-addr" class="bili-copy-btn">复制</button>
-                    </div>
-                    <p style="margin: 0; font-weight: bold;">推流码:</p>
-                    <div style="display: flex; align-items: center;">
-                        <input id="stream-code" readonly value="${rtmpCode}" title="${rtmpCode}" class="bili-input" />
-                        <button id="copy-code" class="bili-copy-btn">复制</button>
-                    </div>
-                </div>
-                <div class="bili-important-tip">
-                    <p style="margin: 0; font-weight: bold;">重要提示:</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">1. 长时间无信号会自动关闭直播</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">2. 推流码如果变动会有提示</p>
-                </div>
-            </div>
-        `;
-
-    resultArea.innerHTML = resultHTML;
-    resultArea.style.display = "block";
-    // 添加复制按钮事件
-    const copyAddrBtn = document.getElementById("copy-addr");
-    if (copyAddrBtn) {
-      copyAddrBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpAddr, copyAddrBtn);
-      });
-    }
-    const copyCodeBtn = document.getElementById("copy-code");
-    if (copyCodeBtn) {
-      copyCodeBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpCode, copyCodeBtn);
-      });
-    }
-    // 新增：推流信息区插入后，重新应用颜色模式
-    const isDarkMode = GM_getValue("bili_dark_mode", false);
-    applyColorMode(isDarkMode);
-  }
-
-  // 修改直播标题
-  async function editLiveTitle() {
-    if (!isLiveStarted || !roomId) {
-      showMessage("请先开始直播", true);
-      return;
-    }
-
-    // 直接使用UI输入框的值
-    const newTitle = document.getElementById("bili-title").value.trim();
-    if (!newTitle) {
-      showMessage("请输入直播标题", true);
-      return;
-    }
-
+  async function autoFillRoomIdByAccount(button) {
+    const original = button.innerHTML;
+    button.disabled = true;
+    button.innerHTML = `${icon("reload", 12)}<span>…</span>`;
     try {
-      const success = await updateLiveTitle(roomId, newTitle);
-      if (success) {
-        // 更新本地存储的标题信息
-        if (streamInfo) {
-          streamInfo.title = newTitle;
-          GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
-        }
-        GM_setValue(STORAGE_KEYS.LAST_TITLE, newTitle);
-        showMessage("直播标题修改成功");
-      } else {
-        showMessage("修改直播标题失败，请检查权限或网络连接", true);
+      const nav = await biliApi(API.NAV);
+      if (!nav || nav.code !== 0 || !nav.data?.mid) {
+        throw new Error("未登录或无法获取账号信息");
+      }
+      const uid = nav.data.mid;
+      const result = await biliApi(`${API.ROOM_ID_BY_UID}${uid}`);
+      const found = result?.data?.room_id;
+      if (!found) throw new Error(result?.message || "该账号还没有直播间");
+      const roomInput = $("#blh-room-id");
+      if (roomInput) roomInput.value = found;
+      roomId = String(found);
+      GM_setValue(STORAGE_KEYS.LAST_ROOM_ID, roomId);
+      updateButtonsForLive(isLiveStarted);
+      showMessage(`已自动填入房间号 ${roomId}`);
+      refreshRoomStatus();
+    } catch (error) {
+      showMessage(error.message || "自动获取房间号失败", true);
+    } finally {
+      button.disabled = false;
+      button.innerHTML = original;
+    }
+  }
+
+  async function refreshRoomStatus(silent = false) {
+    const target = $("#blh-room-id")?.value?.trim() || roomId;
+    if (!target) return;
+    try {
+      const result = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+      if (!result || result.code !== 0 || !result.data) return;
+      const data = result.data;
+      updateStatusBar(data, target);
+      const titleInput = $("#blh-title");
+      if (titleInput && !titleInput.value && data.title) {
+        titleInput.value = data.title;
       }
     } catch (error) {
-      console.error("修改标题错误:", error);
-      showMessage("修改直播标题时发生错误", true);
+      if (!silent) console.warn("[BiliLive] 房间状态获取失败:", error);
     }
   }
 
-  // 修改直播分区
-  async function editLiveArea() {
-    if (!isLiveStarted || !roomId) {
-      showMessage("请先开始直播", true);
-      return;
-    }
+  function updateStatusBar(data, fallbackId) {
+    const badge = $("#blh-live-badge");
+    const text = $("#blh-status-text");
+    if (!badge || !text) return;
+    const onAir = data.live_status === 1;
+    badge.textContent = onAir ? "ON AIR" : "STANDBY";
+    badge.classList.toggle("blh-onair", onAir);
+    const areaName = data.area_name ? ` · ${data.area_name}` : "";
+    const online = data.online ?? "-";
+    text.textContent = `房间 ${data.room_id ?? fallbackId}${areaName} · 人气 ${online}`;
+    text.title = text.textContent;
+    if (fabDotEl) fabDotEl.classList.toggle("blh-on", onAir || isLiveStarted);
+  }
 
-    const areaSelect = document.getElementById("bili-area");
-    const newAreaId = areaSelect.value;
-
+  async function checkActualLiveStatus() {
+    if (!roomId) return;
     try {
-      // 直接更新分区，不重新开播
-      const success = await updateLiveArea(roomId, newAreaId);
-      
-      if (success) {
-        // 更新本地存储的分区信息
-        if (streamInfo) {
-          streamInfo.areaId = newAreaId;
-          GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
-        }
-        GM_setValue(STORAGE_KEYS.LAST_AREA_ID, newAreaId);
-        showMessage("分区修改成功，直播继续进行中");
-      } else {
-        showMessage("修改分区失败，请检查权限或网络连接", true);
-      }
-    } catch (error) {
-      console.error("修改分区错误:", error);
-      showMessage("修改分区时发生错误", true);
-    }
-  }
-
-  // 开始直播
-  async function startLive() {
-    // 获取输入值
-    roomId = document.getElementById("bili-room-id").value.trim();
-    const areaId = document.getElementById("bili-area").value;
-    const liveTitle = document.getElementById("bili-title").value.trim();
-
-    // 验证输入
-    if (!roomId) {
-      showMessage("请输入房间ID", true);
-      return;
-    }
-
-    if (!liveTitle) {
-      showMessage("请输入直播标题", true);
-      return;
-    }
-
-    if (!csrf) {
-      showMessage("无法获取CSRF令牌，请确保已登录B站", true);
-      return;
-    }
-
-    try {
-      const titleUpdated = await updateLiveTitle(roomId, liveTitle);
-      if (!titleUpdated) {
-        showMessage(
-          "设置直播标题失败，请确认是否已登录或有权限修改此直播间",
-          true
-        );
-        return;
-      }
-
-      // 设置请求参数
-      startData.room_id = roomId;
-      startData.csrf_token = csrf;
-      startData.csrf = csrf;
-      startData.area_v2 = areaId;
-
-      // 获取推流码
-      showMessage("正在获取推流码...");
-
-      const startLiveResponse = await gmRequest({
-        method: "POST",
-        url: API_URL_START_LIVE,
-        headers: headers,
-        data: new URLSearchParams(startData).toString(),
-      });
-
-      const startLiveResult = JSON.parse(startLiveResponse.responseText);
-
-      if (startLiveResult.code === 0) {
-        // 成功获取
-        handleStartLiveSuccess(startLiveResult.data, liveTitle, areaId);
-      } else if (startLiveResult.code === 60024 || (startLiveResult.data && startLiveResult.data.qr)) {
-        // 需要人脸验证
-        console.log("需要人脸验证:", startLiveResult);
-        showMessage("需要人脸验证，正在显示二维码...");
-        await handleFaceAuth(startLiveResult.data.qr, roomId, liveTitle, areaId);
-      } else {
-        console.error("Start live API error:", startLiveResult);
-        showMessage(
-          `获取推流码失败: ${startLiveResult.message || "未知错误"} (${startLiveResult.code})`,
-          true
-        );
-      }
-    } catch (errorResponse) {
-      console.error("API request failed in startLive:", errorResponse);
-      let errorMessage = "网络请求失败或解析错误";
-      if (errorResponse && errorResponse.responseText) {
-        try {
-          const parsedError = JSON.parse(errorResponse.responseText);
-          errorMessage = `API错误: ${parsedError.message || "未知API错误"}`;
-        } catch (e) {}
-      } else if (errorResponse instanceof Error) {
-        errorMessage = `请求错误: ${errorResponse.message}`;
-      }
-      showMessage(errorMessage, true);
-    }
-  }
-
-  // 处理人脸验证
-  async function handleFaceAuth(qrUrl, roomId, title, areaId) {
-    if (!qrUrl) {
-      showMessage("未获取到人脸验证二维码", true);
-      return;
-    }
-
-    try {
-      // 显示二维码
-      showQRCode(qrUrl);
-      
-      // 设置人脸验证数据
-      faceAuthData.room_id = roomId;
-      faceAuthData.csrf_token = csrf;
-      faceAuthData.csrf = csrf;
-
-      // 轮询验证状态
-      let isVerified = false;
-      let attempts = 0;
-      const maxAttempts = 60; // 最多等待60秒
-
-      showMessage("请使用B站客户端扫描二维码进行人脸验证...");
-
-      while (!isVerified && attempts < maxAttempts) {
-        try {
-          const response = await gmRequest({
-            method: "POST",
-            url: API_URL_FACE_AUTH,
-            headers: headers,
-            data: new URLSearchParams(faceAuthData).toString(),
-          });
-
-          const result = JSON.parse(response.responseText);
-          
-          if (result.code === 0 && result.data && result.data.is_identified) {
-            isVerified = true;
-            hideQRCode();
-            showMessage("人脸验证成功，正在重新获取推流码...");
-            
-            // 验证成功后重新开始直播
-            await retryStartLive(roomId, title, areaId);
-            return;
-          }
-          
-          // 等待1秒后重试
-          await new Promise(resolve => setTimeout(resolve, 1000));
-          attempts++;
-          
-        } catch (error) {
-          console.error("人脸验证状态检查失败:", error);
-          attempts++;
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-      }
-
-      // 超时处理
-      hideQRCode();
-      showMessage("人脸验证超时，请重试", true);
-      
-    } catch (error) {
-      console.error("人脸验证处理失败:", error);
-      hideQRCode();
-      showMessage("人脸验证处理失败，请重试", true);
-    }
-  }
-
-  // 显示二维码
-  function showQRCode(qrUrl) {
-    // 移除已存在的二维码容器和遮罩
-    const existingContainer = document.getElementById('bili-qr-container');
-    const existingOverlay = document.getElementById('bili-qr-overlay');
-    if (existingContainer) {
-      existingContainer.remove();
-    }
-    if (existingOverlay) {
-      existingOverlay.remove();
-    }
-
-    // 创建遮罩层
-    const overlay = document.createElement('div');
-    overlay.id = 'bili-qr-overlay';
-    overlay.style.cssText = `
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 100%;
-      background: rgba(0, 0, 0, 0.5);
-      z-index: 10001;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    `;
-
-    // 创建二维码容器
-    const qrContainer = document.createElement('div');
-    qrContainer.id = 'bili-qr-container';
-    qrContainer.style.cssText = `
-      position: relative;
-      background: rgba(255, 255, 255, 0.98);
-      border: 1px solid #ddd;
-      border-radius: 12px;
-      padding: 30px;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.3);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      text-align: center;
-      min-width: 300px;
-      max-width: 90vw;
-      max-height: 90vh;
-    `;
-
-    const title = document.createElement('h3');
-    title.textContent = '人脸验证';
-    title.style.cssText = `
-      margin: 0 0 15px 0;
-      color: #fb7299;
-      font-size: 18px;
-      font-weight: bold;
-    `;
-    
-    const instruction = document.createElement('p');
-    instruction.textContent = '请使用B站客户端扫描二维码进行人脸验证';
-    instruction.style.cssText = `
-      margin: 0 0 20px 0;
-      color: #666;
-      font-size: 14px;
-    `;
-    
-    const qrDiv = document.createElement('div');
-    qrDiv.id = 'bili-qr-code';
-    qrDiv.style.cssText = `
-      margin: 20px auto;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-    `;
-
-    const closeBtn = document.createElement('button');
-    closeBtn.textContent = '取消';
-    closeBtn.style.cssText = `
-      background: #ff4b4b;
-      color: white;
-      border: none;
-      border-radius: 5px;
-      padding: 10px 20px;
-      cursor: pointer;
-      margin-top: 20px;
-      font-size: 14px;
-    `;
-    closeBtn.onmouseover = () => closeBtn.style.background = '#d9363e';
-    closeBtn.onmouseout = () => closeBtn.style.background = '#ff4b4b';
-    closeBtn.onclick = () => {
-      hideQRCode();
-      showMessage("已取消人脸验证", true);
-    };
-
-    qrContainer.appendChild(title);
-    qrContainer.appendChild(instruction);
-    qrContainer.appendChild(qrDiv);
-    qrContainer.appendChild(closeBtn);
-    
-    // 将二维码容器添加到遮罩层中
-    overlay.appendChild(qrContainer);
-    document.body.appendChild(overlay);
-    
-    // 点击遮罩层外部关闭二维码
-    overlay.addEventListener('click', function(e) {
-      if (e.target === overlay) {
-        hideQRCode();
-        showMessage("已取消人脸验证", true);
-      }
-    });
-
-    // 生成二维码
-    try {
-      if (typeof QRCode !== 'undefined') {
-        console.log('QRCode库已加载');
-        console.log('qrUrl:', qrUrl);
-        console.log('QRCode.CorrectLevel:', QRCode.CorrectLevel);
-        
-        // 创建二维码 - 使用更兼容的方式
-        const qrcode = new QRCode(qrDiv, qrUrl);
-        
-        // 等待DOM更新后检查是否成功生成
-        setTimeout(() => {
-          if (qrDiv.innerHTML.trim() === '') {
-            console.log('二维码DOM为空，尝试备用方法');
-            // 备用方法：手动创建二维码
-            try {
-              qrDiv.innerHTML = '';
-              const qrcode2 = new QRCode(qrDiv, {
-                text: qrUrl,
-                width: 200,
-                height: 200,
-                colorDark: "#000000",
-                colorLight: "#ffffff"
-              });
-
-              // 再次检查
-              setTimeout(() => {
-                if (qrDiv.innerHTML.trim() === '') {
-                  console.log('备用方法也失败，显示链接');
-                  qrDiv.innerHTML = `
-                    <p style="color: #666; font-size: 14px; line-height: 1.5; text-align: center;">
-                      二维码生成失败，请手动访问：<br>
-                      <a href="${qrUrl}" target="_blank" style="color: #fb7299; text-decoration: none; word-break: break-all;">${qrUrl}</a>
-                    </p>
-                  `;
-                } else {
-                  console.log('备用方法生成二维码成功');
-                }
-              }, 500);
-            } catch (backupError) {
-              console.error('备用二维码生成失败:', backupError);
-              qrDiv.innerHTML = `
-                <p style="color: #666; font-size: 14px; line-height: 1.5; text-align: center;">
-                  二维码生成失败，请手动访问：<br>
-                  <a href="${qrUrl}" target="_blank" style="color: #fb7299; text-decoration: none; word-break: break-all;">${qrUrl}</a>
-                </p>
-              `;
-            }
-          } else {
-            console.log('二维码生成成功');
-          }
-        }, 500);
-
-      } else {
-        console.log('QRCode库未加载，显示链接');
-        // 如果QRCode库未加载，显示链接
-        qrDiv.innerHTML = `
-          <p style="color: #666; font-size: 14px; line-height: 1.5; text-align: center;">
-            二维码库未加载，请手动访问：<br>
-            <a href="${qrUrl}" target="_blank" style="color: #fb7299; text-decoration: none; word-break: break-all;">${qrUrl}</a>
-          </p>
-        `;
-      }
-    } catch (error) {
-      console.error('生成二维码失败:', error);
-      qrDiv.innerHTML = `
-        <p style="color: #ff4b4b; font-size: 14px; line-height: 1.5; text-align: center;">
-          生成二维码失败，请手动访问：<br>
-          <a href="${qrUrl}" target="_blank" style="color: #fb7299; text-decoration: none; word-break: break-all;">${qrUrl}</a>
-        </p>
-      `;
-    }
-  }
-
-  // 隐藏二维码
-  function hideQRCode() {
-    const qrContainer = document.getElementById('bili-qr-container');
-    const qrOverlay = document.getElementById('bili-qr-overlay');
-    if (qrContainer) {
-      qrContainer.remove();
-    }
-    if (qrOverlay) {
-      qrOverlay.remove();
-    }
-  }
-
-  // 重试开始直播
-  async function retryStartLive(roomId, title, areaId) {
-    try {
-      // 重新设置开始直播数据
-      startData.room_id = roomId;
-      startData.csrf_token = csrf;
-      startData.csrf = csrf;
-      startData.area_v2 = areaId;
-
-      const response = await gmRequest({
-        method: "POST",
-        url: API_URL_START_LIVE,
-        headers: headers,
-        data: new URLSearchParams(startData).toString(),
-      });
-
-      const result = JSON.parse(response.responseText);
-
-      if (result.code === 0) {
-        handleStartLiveSuccess(result.data, title, areaId);
-      } else {
-        console.error("重试开始直播失败:", result);
-        showMessage(`重试开始直播失败: ${result.message || "未知错误"} (${result.code})`, true);
-      }
-    } catch (error) {
-      console.error("重试开始直播请求失败:", error);
-      showMessage("重试开始直播请求失败", true);
-    }
-  }
-
-  // 处理开始直播成功
-  function handleStartLiveSuccess(data, title, areaId) {
-    const rtmpAddr = data.rtmp.addr;
-    const rtmpCode = data.rtmp.code;
-
-    // 新增：保存本次推流信息到本地用于下次对比
-    GM_setValue("bili_last_rtmp_addr", rtmpAddr);
-    GM_setValue("bili_last_rtmp_code", rtmpCode);
-
-    // 检查上次推流信息是否有变动
-    let changeTip = "";
-    const prevAddr = GM_getValue("bili_prev_rtmp_addr");
-    const prevCode = GM_getValue("bili_prev_rtmp_code");
-    if (prevAddr && prevCode) {
-      if (prevAddr !== rtmpAddr || prevCode !== rtmpCode) {
-        changeTip = `<div class=\"bili-tip-yellow\"><span style=\"font-weight:bold;\">注意：</span>本次推流信息与上次不同，请确认已更新到OBS等推流软件！</div>`;
-      } else {
-        changeTip = `<div class=\"bili-tip-green\"><span style=\"font-weight:bold;\">推流信息没有变动</span></div>`;
-      }
-    }
-    // 更新本地上次推流信息为本次
-    GM_setValue("bili_prev_rtmp_addr", rtmpAddr);
-    GM_setValue("bili_prev_rtmp_code", rtmpCode);
-
-    // 显示推流信息
-    const resultHTML = `
-            <div style="display: flex; flex-direction: column; gap: 8px;">
-                <h3 class="bili-title" style="font-size: 16px;">推流信息</h3>
-                <div>
-                    <p style="margin: 0; font-weight: bold;">服务器地址:</p>
-                    <div style="display: flex; align-items: center; margin-bottom: 8px;">
-                        <input id="server-addr" readonly value="${rtmpAddr}" title="${rtmpAddr}" class="bili-input" />
-                        <button id="copy-addr" class="bili-copy-btn">复制</button>
-                    </div>
-                    <p style="margin: 0; font-weight: bold;">推流码:</p>
-                    <div style="display: flex; align-items: center;">
-                        <input id="stream-code" readonly value="${rtmpCode}" title="${rtmpCode}" class="bili-input" />
-                        <button id="copy-code" class="bili-copy-btn">复制</button>
-                    </div>
-                </div>
-                ${changeTip}
-                <div class="bili-important-tip">
-                    <p style="margin: 0; font-weight: bold;">重要提示:</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">1. 长时间无信号会自动关闭直播</p>
-                    <p style="margin: 3px 0 0; font-size: 13px;">2. 推流码如果变动会有提示</p>
-                </div>
-            </div>
-        `;
-
-    const resultArea = document.getElementById("bili-result");
-    resultArea.innerHTML = resultHTML;
-    resultArea.style.display = "block";
-    // 添加复制按钮事件
-    const copyAddrBtn = document.getElementById("copy-addr");
-    if (copyAddrBtn) {
-      copyAddrBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpAddr, copyAddrBtn);
-      });
-    }
-    const copyCodeBtn = document.getElementById("copy-code");
-    if (copyCodeBtn) {
-      copyCodeBtn.addEventListener("click", function () {
-        copyToClipboardWithButton(rtmpCode, copyCodeBtn);
-      });
-    }
-    // 新增：推流信息区插入后，重新应用颜色模式
-    const isDarkMode = GM_getValue("bili_dark_mode", false);
-    applyColorMode(isDarkMode);
-
-    // 更新按钮状态
-    updateButtonsForLive(true);
-
-    // 保存直播状态
-    isLiveStarted = true;
-    streamInfo = {
-      rtmpAddr,
-      rtmpCode,
-      roomId,
-      areaId,
-      title,
-    };
-
-    GM_setValue("isLiveStarted", true);
-    GM_setValue("streamInfo", streamInfo);
-
-    // 显示通知
-    GM_notification({
-      text: "已成功获取推流码并开始直播",
-      title: "B站推流码获取工具",
-      timeout: 5000,
-    });
-  }
-
-  // 更新直播标题
-  async function updateLiveTitle(roomId, title) {
-    titleData.room_id = roomId;
-    titleData.title = title;
-    titleData.csrf_token = csrf;
-    titleData.csrf = csrf;
-    try {
-      const response = await gmRequest({
-        method: "POST",
-        url: API_URL_UPDATE_ROOM,
-        headers: headers,
-        data: new URLSearchParams(titleData).toString(),
-      });
-      const result = JSON.parse(response.responseText);
-      if (result.code !== 0) {
-        console.error("Update title API error:", result);
-      }
-      return result.code === 0;
-    } catch (errorResponse) {
-      console.error("Update title request error:", errorResponse);
-      return false;
-    }
-  }
-
-  // 更新直播分区
-  async function updateLiveArea(roomId, areaId) {
-    areaData.room_id = roomId;
-    areaData.area_id = areaId;
-    areaData.csrf_token = csrf;
-    areaData.csrf = csrf;
-    try {
-      const response = await gmRequest({
-        method: "POST",
-        url: API_URL_UPDATE_ROOM,
-        headers: headers,
-        data: new URLSearchParams(areaData).toString(),
-      });
-      const result = JSON.parse(response.responseText);
-      if (result.code !== 0) {
-        console.error("Update area API error:", result);
-      }
-      return result.code === 0;
-    } catch (errorResponse) {
-      console.error("Update area request error:", errorResponse);
-      return false;
-    }
-  }
-
-  // 停止直播
-  async function stopLive() {
-    if (!isLiveStarted) return;
-
-    if (!confirm("确定要结束直播吗？")) return;
-
-    // 设置请求参数
-    stopData.room_id = roomId;
-    stopData.csrf_token = csrf;
-    stopData.csrf = csrf;
-
-    try {
-      const response = await gmRequest({
-        method: "POST",
-        url: API_URL_STOP_LIVE,
-        headers: headers,
-        data: new URLSearchParams(stopData).toString(),
-      });
-      const result = JSON.parse(response.responseText);
-
-      if (result.code === 0) {
-        // 成功结束直播
-        showMessage("直播已成功结束");
-
-        // 更新按钮状态
-        updateButtonsForLive(false);
-
-        // 清除直播状态
+      const result = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(roomId)}`);
+      if (!result || result.code !== 0 || !result.data) return;
+      const actual = result.data.live_status;
+      if (isLiveStarted && actual !== 1) {
         isLiveStarted = false;
         streamInfo = null;
-
-        GM_setValue("isLiveStarted", false);
-        GM_setValue("streamInfo", null);
-
-        // 隐藏推流信息区域，回到未开播状态
-        const resultArea = document.getElementById("bili-result");
-        if (resultArea) {
-          setTimeout(() => {
-            resultArea.style.display = "none";
-          }, 2000); // 2秒后隐藏，让用户看到结束成功的消息
-        }
-      } else {
-        console.error("Stop live API error:", result);
-        showMessage(`结束直播失败: ${result.message || "未知错误"}`, true);
+        GM_setValue(STORAGE_KEYS.IS_LIVE_STARTED, false);
+        GM_setValue(STORAGE_KEYS.STREAM_INFO, null);
+        updateButtonsForLive(false);
+        renderStreamInfo(null);
+        showMessage("检测到直播已结束，状态已同步");
+      } else if (!isLiveStarted && actual === 1) {
+        showMessage("该房间正在直播中（可能由其他工具开启）");
       }
-    } catch (errorResponse) {
-      console.error("Stop live request error:", errorResponse);
-      let errorMessage = "网络请求失败或解析错误";
-      if (errorResponse && errorResponse.responseText) {
-        try {
-          const parsedError = JSON.parse(errorResponse.responseText);
-          errorMessage = `API错误: ${parsedError.message || "未知API错误"}`;
-        } catch (e) {}
-      } else if (errorResponse instanceof Error) {
-        errorMessage = `请求错误: ${errorResponse.message}`;
-      }
-      showMessage(errorMessage, true);
+    } catch (error) {
+      console.warn("[BiliLive] 直播状态检查失败:", error);
     }
   }
 
-  // 显示消息（优化版：不覆盖推流信息）
-  function showMessage(message, isError = false) {
-    const resultArea = document.getElementById("bili-result");
-    if (resultArea && isLiveStarted && streamInfo) {
-      // 如果已开播，在推流信息区域内添加状态提示
-      showStatusInStreamInfo(message, isError);
-    } else if (resultArea) {
-      // 未开播时，正常显示消息
-      resultArea.innerHTML = `<p class="bili-message${
-        isError ? " bili-message-error" : ""
-      }">${message}</p>`;
-      resultArea.style.display = "block";
+  /* ========================================================================
+   * 直播姬版本 / 开播
+   * ===================================================================== */
+
+  async function getLivehimeVersion() {
+    const cached = GM_getValue(STORAGE_KEYS.VERSION_CACHE);
+    if (cached?.version && cached?.build && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
+      return cached;
     }
-
-    // 始终显示Toast通知
-    GM_notification({
-      text: message,
-      title: isError ? "错误" : "B站推流码获取工具",
-      timeout: 5000,
-    });
-  }
-
-  // 在推流信息区域显示状态提示
-  function showStatusInStreamInfo(message, isError = false) {
-    const resultArea = document.getElementById("bili-result");
-    if (!resultArea) return;
-
-    // 查找或创建状态栏
-    let statusBar = document.getElementById("bili-status-bar");
-    if (!statusBar) {
-      statusBar = document.createElement("div");
-      statusBar.id = "bili-status-bar";
-      statusBar.style.cssText = `
-        margin-bottom: 10px;
-        padding: 8px 12px;
-        border-radius: 4px;
-        font-size: 13px;
-        text-align: center;
-        transition: all 0.3s ease;
-      `;
-      // 将状态栏插入到推流信息的前面
-      resultArea.insertBefore(statusBar, resultArea.firstChild);
-    }
-
-    // 设置状态栏样式和内容
-    statusBar.className = isError ? "bili-status-error" : "bili-status-success";
-    statusBar.textContent = message;
-    statusBar.style.display = "block";
-
-    // 3秒后自动隐藏状态栏
-    clearTimeout(statusBar._hideTimer);
-    statusBar._hideTimer = setTimeout(() => {
-      if (statusBar) {
-        statusBar.style.display = "none";
+    try {
+      const query = appSign({ system_version: "2", ts: String(Date.now()) });
+      const result = await biliApi(`${API.LIVE_VERSION}?${query}`);
+      const data = result?.data || result;
+      const version = data?.curr_version;
+      const build = data?.build;
+      if (result.code === 0 && version && build) {
+        const fresh = { version: String(version), build: String(build), ts: Date.now() };
+        GM_setValue(STORAGE_KEYS.VERSION_CACHE, fresh);
+        return fresh;
       }
-    }, 3000);
+    } catch (error) {
+      console.warn("[BiliLive] 直播姬版本获取失败，使用兜底版本:", error);
+    }
+    return { version: FALLBACK_VERSION, build: FALLBACK_BUILD, ts: 0 };
   }
 
-  // 复制到剪贴板
-  function copyToClipboard(text) {
-    GM_setClipboard(text);
-    showMessage("已复制到剪贴板");
+  function buildStartLiveBody(targetRoomId, areaId, version, build) {
+    return {
+      room_id: String(targetRoomId),
+      platform: "pc_link",
+      backup_stream: "0",
+      csrf,
+      csrf_token: csrf,
+      area_v2: String(areaId || ""),
+      version: String(version),
+      build: String(build),
+      ts: String(Date.now()),
+    };
   }
 
-  // 复制到剪贴板（按钮变已复制，不弹窗）
-  function copyToClipboardWithButton(text, btn) {
-    GM_setClipboard(text);
-    if (!btn) return;
-    const oldText = btn.textContent;
-    btn.textContent = "已复制";
-    btn.disabled = true;
-    btn.classList.add("bili-copy-btn");
-    setTimeout(() => {
-      btn.textContent = oldText;
-      btn.disabled = false;
-      btn.classList.add("bili-copy-btn");
-    }, 2000);
+  async function requestStartLive(targetRoomId, areaId) {
+    const { version, build } = await getLivehimeVersion();
+    const body = buildStartLiveBody(targetRoomId, areaId, version, build);
+    return await biliApi(API.START_LIVE, { method: "POST", data: body, signed: true });
   }
 
-  // 获取指定cookie (使用GM_cookie API)
-  function getCookie(name) {
-    return new Promise((resolve) => {
-      GM_cookie("list", { url: "https://www.bilibili.com", name: name }, (cookieList, error) => {
-        if (error) {
-          console.error(`获取cookie ${name} 失败:`, error);
-          resolve(null);
+  async function startLive() {
+    const roomInput = $("#blh-room-id");
+    const areaSelect = $("#blh-area");
+    const titleInput = $("#blh-title");
+
+    roomId = roomInput ? roomInput.value.trim() : "";
+    const areaId = areaSelect ? areaSelect.value : "";
+    const title = titleInput ? titleInput.value.trim() : "";
+
+    if (!roomId) return showMessage("请先填写房间ID", true);
+    if (!title) return showMessage("请先填写直播标题", true);
+    if (!csrf) csrf = (await getCsrfToken()) || "";
+    if (!csrf) return showMessage("无法获取 CSRF 令牌，请确认已登录 B 站", true);
+
+    startLiveButton.disabled = true;
+    showMessage("正在设置标题并发起开播…");
+    try {
+      const ok = await updateLiveTitle(roomId, title);
+      if (!ok) {
+        startLiveButton.disabled = false;
+        return showMessage("设置直播标题失败，请确认登录状态与直播间权限", true);
+      }
+
+      const result = await requestStartLive(roomId, areaId);
+      if (result.code === 0) {
+        handleStartLiveSuccess(result.data, title, areaId);
+        return;
+      }
+      if (result.code === 60024 || result.data?.qr) {
+        showMessage("需要人脸验证，请用 B 站客户端扫码");
+        await handleFaceAuth(result.data?.qr, roomId, title, areaId);
+        return;
+      }
+      startLiveButton.disabled = false;
+      console.error("[BiliLive] startLive 失败:", result);
+      showMessage(`获取推流码失败: ${result.message || "未知错误"} (${result.code})`, true);
+    } catch (error) {
+      startLiveButton.disabled = false;
+      console.error("[BiliLive] startLive 请求异常:", error);
+      showMessage(error.message || "网络请求失败", true);
+    }
+  }
+
+  async function retryStartLive(targetRoomId, title, areaId) {
+    try {
+      const result = await requestStartLive(targetRoomId, areaId);
+      if (result.code === 0) {
+        handleStartLiveSuccess(result.data, title, areaId);
+        return;
+      }
+      startLiveButton.disabled = false;
+      showMessage(`重试开播失败: ${result.message || "未知错误"} (${result.code})`, true);
+    } catch (error) {
+      startLiveButton.disabled = false;
+      showMessage("重试开播请求失败", true);
+    }
+  }
+
+  /* ========================================================================
+   * 60024 人脸验证（二维码 + 轮询 + 倒计时）
+   * ===================================================================== */
+
+  async function handleFaceAuth(qrUrl, targetRoomId, title, areaId) {
+    if (!qrUrl) {
+      startLiveButton.disabled = false;
+      return showMessage("未获取到人脸验证二维码", true);
+    }
+    faceAuthCancelled = false;
+    showQRCode(qrUrl);
+    const data = {
+      room_id: targetRoomId,
+      face_auth_code: "60024",
+      csrf_token: csrf,
+      csrf,
+      visit_id: "",
+    };
+    const maxAttempts = 120;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (faceAuthCancelled) return;
+      updateQRCountdown(maxAttempts - attempt);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (faceAuthCancelled) return;
+      try {
+        const result = await biliApi(API.FACE_AUTH, { method: "POST", data });
+        if (result.code === 0 && result.data?.is_identified) {
+          hideQRCode();
+          showMessage("人脸验证成功，正在重新获取推流码…");
+          await retryStartLive(targetRoomId, title, areaId);
           return;
         }
-
-        if (cookieList && cookieList.length > 0) {
-          resolve(cookieList[0].value);
-        } else {
-          resolve(null);
-        }
-      });
-    });
+      } catch (error) {
+        console.warn("[BiliLive] 人脸验证状态查询失败:", error);
+      }
+    }
+    hideQRCode();
+    startLiveButton.disabled = false;
+    showMessage("人脸验证超时，请重试", true);
   }
 
-  // 显示Cookies信息
-  async function showCookies() {
-    const buvid3 = await getCookie("buvid3");
-    const sessdata = await getCookie("SESSDATA");
-    const bili_jct = await getCookie("bili_jct");
+  function showQRCode(qrUrl) {
+    hideQRCode();
+    const qrBox = el("div", { class: "blh-qr-box", id: "blh-qr-box" });
+    const countdown = el("div", {
+      class: "blh-qr-count",
+      id: "blh-qr-countdown",
+      text: "等待扫码…",
+    });
+    const cancel = () => {
+      faceAuthCancelled = true;
+      hideQRCode();
+      if (startLiveButton) startLiveButton.disabled = false;
+      showMessage("已取消人脸验证", true);
+    };
+    const overlay = el("div", {
+      class: "blh-qr-overlay",
+      id: "blh-qr-overlay",
+      onclick: (event) => {
+        if (event.target === overlay) cancel();
+      },
+    });
+    const card = el("div", { class: "blh-qr-card pixel-raised", "data-slot": "dialog-content" }, [
+      el("h3", { html: `${icon("warning-box", 16)}<span>人脸验证</span>` }),
+      el("p", { text: "请使用 B 站客户端扫码完成验证" }),
+      qrBox,
+      countdown,
+      el("button", {
+        class: "blh-btn tone-destructive pixel-raised pixel-tone-destructive",
+        type: "button",
+        text: "取消",
+        onclick: cancel,
+      }),
+    ]);
+    overlay.appendChild(card);
+    rootEl.appendChild(overlay);
 
-    // 检查是否所有必要的cookie都存在
-    const missingCookies = [];
-    if (!buvid3) missingCookies.push("buvid3");
-    if (!sessdata) missingCookies.push("SESSDATA");
-    if (!bili_jct) missingCookies.push("bili_jct");
+    const fallback = () =>
+      (qrBox.innerHTML = `<a href="${escapeHtml(qrUrl)}" target="_blank" rel="noreferrer">二维码生成失败，点击手动打开验证页</a>`);
 
-    const resultArea = document.getElementById("bili-result");
-    if (!resultArea) return;
-
-    if (missingCookies.length > 0) {
-      // 有cookie缺失
-      resultArea.innerHTML = `
-        <div class="bili-important-tip">
-          <p style="margin: 0; font-weight: bold;">错误：</p>
-          <p style="margin: 3px 0 0; font-size: 13px;">缺少以下Cookie: ${missingCookies.join(", ")}</p>
-          <p style="margin: 3px 0 0; font-size: 13px;">请确保已登录B站</p>
-        </div>
-      `;
-    } else {
-      // 构造cookies字符串
-      const cookiesString = `buvid3=${buvid3}; SESSDATA=${sessdata}; bili_jct=${bili_jct}`;
-
-      resultArea.innerHTML = `
-        <div style="display: flex; flex-direction: column; gap: 8px;">
-          <h3 class="bili-title" style="font-size: 16px;">Cookies 信息</h3>
-          <div>
-            <p style="margin: 0 0 8px; font-weight: bold;">完整Cookies字符串:</p>
-            <div style="display: flex; align-items: center;">
-              <textarea id="cookie-full" readonly class="bili-input" style="min-height: 80px; resize: none; word-break: break-all; overflow: hidden;">${cookiesString}</textarea>
-              <button id="copy-full" class="bili-copy-btn">复制</button>
-            </div>
-          </div>
-          <div class="bili-tip-yellow">
-            <p style="margin: 0; font-weight: bold;">提示:</p>
-            <p style="margin: 3px 0 0; font-size: 13px;">这些Cookie包含敏感信息，请勿泄露给他人</p>
-          </div>
-        </div>
-      `;
-
-      // 添加复制按钮事件
-      const copyFullBtn = document.getElementById("copy-full");
-      if (copyFullBtn) {
-        copyFullBtn.addEventListener("click", function () {
-          copyToClipboardWithButton(cookiesString, copyFullBtn);
+    try {
+      if (typeof QRCode !== "undefined") {
+        new QRCode(qrBox, {
+          text: qrUrl,
+          width: 200,
+          height: 200,
+          correctLevel: QRCode.CorrectLevel?.M,
         });
+        setTimeout(() => {
+          if (!qrBox.querySelector("img, canvas")) fallback();
+        }, 400);
+      } else {
+        fallback();
       }
+    } catch (error) {
+      console.error("[BiliLive] 二维码生成失败:", error);
+      fallback();
+    }
+  }
 
-      // 应用颜色模式
-      const isDarkMode = GM_getValue("bili_dark_mode", false);
-      applyColorMode(isDarkMode);
+  function updateQRCountdown(secondsLeft) {
+    const node = $("#blh-qr-countdown");
+    if (node) node.textContent = `轮询中，剩余 ${secondsLeft}s（点击空白处取消）`;
+  }
+
+  function hideQRCode() {
+    $("#blh-qr-overlay")?.remove();
+  }
+
+  /* ========================================================================
+   * 开播成功 / 推流信息（RTMP/SRT 切换 + 推流码遮罩）
+   * ===================================================================== */
+
+  function handleStartLiveSuccess(data, title, areaId) {
+    const rtmp = data?.rtmp || {};
+    const srt = Array.isArray(data?.protocols)
+      ? data.protocols.find((item) => String(item.protocol).toLowerCase() === "srt")
+      : null;
+
+    const prevAddr = GM_getValue(STORAGE_KEYS.PREV_ADDR);
+    const prevCode = GM_getValue(STORAGE_KEYS.PREV_CODE);
+    let changeTip = "";
+    if (prevAddr && prevCode) {
+      changeTip =
+        prevAddr !== rtmp.addr || prevCode !== rtmp.code
+          ? "warn:推流信息与上次不同，记得同步更新到 OBS"
+          : "info:推流信息与上次一致";
+    }
+    GM_setValue(STORAGE_KEYS.PREV_ADDR, rtmp.addr || "");
+    GM_setValue(STORAGE_KEYS.PREV_CODE, rtmp.code || "");
+
+    isLiveStarted = true;
+    streamInfo = { rtmpAddr: rtmp.addr, rtmpCode: rtmp.code, srt, roomId, areaId, title };
+    GM_setValue(STORAGE_KEYS.IS_LIVE_STARTED, true);
+    GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
+
+    renderStreamInfo(streamInfo, changeTip);
+    updateButtonsForLive(true);
+    notify("已获取推流码，直播开始");
+    refreshRoomStatus(true);
+  }
+
+  function renderStreamInfo(info, changeTip = "") {
+    const container = $("#blh-stream-info");
+    if (!container) return;
+    if (!info) {
+      container.hidden = true;
+      container.innerHTML = "";
+      return;
     }
 
-    resultArea.style.display = "block";
+    const hasSrt = Boolean(info.srt && info.srt.addr);
+    const addrInput = el("input", {
+      class: "blh-input",
+      readonly: true,
+      value: info.rtmpAddr || "",
+    });
+    const codeInput = el("input", {
+      class: "blh-input",
+      type: "password",
+      readonly: true,
+      value: info.rtmpCode || "",
+    });
+
+    const copyAddrButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "复制服务器地址",
+      html: icon("copy", 12),
+      onclick: () => copyWithButton(addrInput.value, copyAddrButton),
+    });
+    const eyeButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "显示/隐藏推流码",
+      html: icon("eye", 12),
+      onclick: () => {
+        const show = codeInput.type === "password";
+        codeInput.type = show ? "text" : "password";
+        eyeButton.innerHTML = icon(show ? "eye-closed" : "eye", 12);
+      },
+    });
+    const copyCodeButton = el("button", {
+      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
+      type: "button",
+      title: "复制推流码",
+      html: icon("copy", 12),
+      onclick: () => copyWithButton(codeInput.value, copyCodeButton),
+    });
+
+    const applyProtocol = (proto) => {
+      const useSrt = proto === "srt" && hasSrt;
+      addrInput.value = useSrt ? info.srt.addr : info.rtmpAddr || "";
+      codeInput.value = useSrt ? info.srt.code : info.rtmpCode || "";
+      container.querySelectorAll(".blh-proto-tab").forEach((tab) => {
+        tab.classList.toggle("blh-active", tab.dataset.proto === (useSrt ? "srt" : "rtmp"));
+      });
+    };
+
+    container.innerHTML = "";
+    container.appendChild(
+      el("div", { class: "blh-block-title", html: `${icon("radio-signal", 14)}<span>推流信息</span>` })
+    );
+
+    if (hasSrt) {
+      const rtmpTab = el("button", {
+        class: "blh-proto-tab blh-active",
+        type: "button",
+        text: "RTMP",
+        "data-proto": "rtmp",
+        onclick: () => applyProtocol("rtmp"),
+      });
+      const srtTab = el("button", {
+        class: "blh-proto-tab",
+        type: "button",
+        text: "SRT",
+        "data-proto": "srt",
+        onclick: () => applyProtocol("srt"),
+      });
+      container.appendChild(el("div", { class: "blh-proto-tabs" }, [rtmpTab, srtTab]));
+    }
+
+    container.appendChild(
+      el("div", { class: "blh-field" }, [
+        el("label", { class: "blh-label", text: "服务器地址" }),
+        el("div", { class: "blh-secret-row" }, [addrInput, copyAddrButton]),
+      ])
+    );
+    container.appendChild(
+      el("div", { class: "blh-field" }, [
+        el("label", { class: "blh-label", text: "推流码（默认遮罩）" }),
+        el("div", { class: "blh-secret-row" }, [codeInput, eyeButton, copyCodeButton]),
+      ])
+    );
+
+    if (changeTip) {
+      const [kind, text] = changeTip.split(":");
+      container.appendChild(
+        el("div", { class: `blh-tip ${kind === "warn" ? "warn" : "info"}` }, [
+          el("span", { html: icon(kind === "warn" ? "warning-box" : "info-box", 14) }),
+          el("div", { class: "blh-tip-body", text }),
+        ])
+      );
+    }
+    container.appendChild(
+      el("div", { class: "blh-tip info" }, [
+        el("span", { html: icon("info-box", 14) }),
+        el("div", {
+          class: "blh-tip-body",
+          text: "长时间无信号会由平台自动关闭直播；推流码变动时这里会提示。",
+        }),
+      ])
+    );
+    container.hidden = false;
   }
 
-  // 页面导航事件监听
+  function copyWithButton(text, button) {
+    GM_setClipboard(text, "text");
+    if (!button) return;
+    const original = button.innerHTML;
+    button.innerHTML = icon("check", 12);
+    button.disabled = true;
+    setTimeout(() => {
+      button.innerHTML = original;
+      button.disabled = false;
+    }, 1200);
+  }
+
+  /* ========================================================================
+   * 直播中修改 / 结束
+   * ===================================================================== */
+
+  async function updateLiveTitle(targetRoomId, title) {
+    try {
+      const result = await biliApi(API.UPDATE_ROOM, {
+        method: "POST",
+        data: {
+          room_id: String(targetRoomId),
+          platform: "pc_link",
+          title,
+          csrf,
+          csrf_token: csrf,
+        },
+      });
+      if (result.code !== 0) console.error("[BiliLive] 修改标题失败:", result);
+      return result.code === 0;
+    } catch (error) {
+      console.error("[BiliLive] 修改标题请求失败:", error);
+      return false;
+    }
+  }
+
+  async function updateLiveArea(targetRoomId, areaId) {
+    try {
+      const result = await biliApi(API.UPDATE_ROOM, {
+        method: "POST",
+        data: {
+          room_id: String(targetRoomId),
+          platform: "pc_link",
+          area_id: String(areaId),
+          csrf,
+          csrf_token: csrf,
+        },
+      });
+      if (result.code !== 0) console.error("[BiliLive] 修改分区失败:", result);
+      return result.code === 0;
+    } catch (error) {
+      console.error("[BiliLive] 修改分区请求失败:", error);
+      return false;
+    }
+  }
+
+  async function editLiveTitle() {
+    if (!isLiveStarted || !roomId) return showMessage("请先开始直播", true);
+    const title = $("#blh-title")?.value.trim();
+    if (!title) return showMessage("请先填写直播标题", true);
+    const ok = await updateLiveTitle(roomId, title);
+    if (ok) {
+      if (streamInfo) {
+        streamInfo.title = title;
+        GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
+      }
+      GM_setValue(STORAGE_KEYS.LAST_TITLE, title);
+      showMessage("直播标题已更新");
+    } else {
+      showMessage("修改标题失败，请检查登录状态与权限", true);
+    }
+  }
+
+  async function editLiveArea() {
+    if (!isLiveStarted || !roomId) return showMessage("请先开始直播", true);
+    const areaId = $("#blh-area")?.value;
+    if (!areaId) return showMessage("请先选择分区", true);
+    const ok = await updateLiveArea(roomId, areaId);
+    if (ok) {
+      if (streamInfo) {
+        streamInfo.areaId = areaId;
+        GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
+      }
+      GM_setValue(STORAGE_KEYS.LAST_AREA_ID, areaId);
+      showMessage("分区已更新，直播继续");
+    } else {
+      showMessage("修改分区失败，请检查登录状态与权限", true);
+    }
+  }
+
+  async function stopLive() {
+    if (!isLiveStarted) return;
+    if (!window.confirm("确定要结束当前直播吗？")) return;
+    if (!csrf) csrf = (await getCsrfToken()) || "";
+    try {
+      const result = await biliApi(API.STOP_LIVE, {
+        method: "POST",
+        data: {
+          room_id: String(roomId),
+          platform: "pc_link",
+          csrf,
+          csrf_token: csrf,
+        },
+      });
+      if (result.code === 0) {
+        isLiveStarted = false;
+        streamInfo = null;
+        GM_setValue(STORAGE_KEYS.IS_LIVE_STARTED, false);
+        GM_setValue(STORAGE_KEYS.STREAM_INFO, null);
+        updateButtonsForLive(false);
+        renderStreamInfo(null);
+        showMessage("直播已结束");
+        notify("直播已结束");
+        refreshRoomStatus(true);
+      } else {
+        showMessage(`结束直播失败: ${result.message || "未知错误"}`, true);
+      }
+    } catch (error) {
+      showMessage(error.message || "结束直播请求失败", true);
+    }
+  }
+
+  function updateButtonsForLive(isLive) {
+    if (startLiveButton) startLiveButton.disabled = Boolean(isLive);
+    if (stopLiveButton) {
+      stopLiveButton.disabled = !(roomId || $("#blh-room-id")?.value.trim());
+    }
+    const updateTitle = $("#blh-update-title");
+    const updateArea = $("#blh-update-area");
+    if (updateTitle) updateTitle.hidden = !isLive;
+    if (updateArea) updateArea.hidden = !isLive;
+    if (fabDotEl) fabDotEl.classList.toggle("blh-on", Boolean(isLive));
+  }
+
+  function restoreLiveState() {
+    if (!isLiveStarted || !streamInfo) return;
+    setTimeout(() => {
+      if (!panelEl) return;
+      updateButtonsForLive(true);
+      renderStreamInfo(streamInfo);
+    }, 300);
+  }
+
+  /* ========================================================================
+   * 消息条
+   * ===================================================================== */
+
+  function showMessage(message, isError = false) {
+    if (noticeEl) {
+      noticeEl.className = `blh-notice blh-show ${isError ? "blh-err" : "blh-ok"}`;
+      noticeEl.innerHTML = `${icon(isError ? "warning-box" : "check", 12)}<span>${escapeHtml(
+        message
+      )}</span>`;
+      clearTimeout(noticeEl._hideTimer);
+      noticeEl._hideTimer = setTimeout(() => {
+        noticeEl.className = "blh-notice";
+      }, 4000);
+    }
+    // 只在出错时弹系统通知，避免正常流程刷屏
+    if (isError) notify(message, true);
+  }
+
+  /* ========================================================================
+   * 启动
+   * ===================================================================== */
+
   window.addEventListener("popstate", init);
   window.addEventListener("hashchange", init);
 
-  // 监听页面可见性变化，页面可见时检查浮动按钮
-  document.addEventListener("visibilitychange", function () {
+  document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      checkFloatButton();
+      if (!document.getElementById("bili-live-helper-host")) init();
     }
   });
 
-  // 使用MutationObserver监听DOM变化，动态检查浮动按钮
-  const observer = new MutationObserver(function () {
-    checkFloatButton();
+  // DOM 变化频繁（直播页弹幕、礼物等），节流后再检查宿主节点
+  let hostCheckTimer = null;
+  const observer = new MutationObserver(() => {
+    if (hostCheckTimer) return;
+    hostCheckTimer = setTimeout(() => {
+      hostCheckTimer = null;
+      if (!document.getElementById("bili-live-helper-host")) init();
+    }, 1000);
   });
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-  });
+  observer.observe(document.body, { childList: true, subtree: true });
 
-  // 初始加载
-  setTimeout(init, 500);
+  setTimeout(init, 400);
 })();

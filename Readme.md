@@ -1,23 +1,30 @@
 # 油猴脚本集
 
-这是一个 Tampermonkey 用户脚本集合，包含各种实用的浏览器自动化脚本。
+这是一个 Tampermonkey / 脚本猫用户脚本集合，包含各种实用的浏览器自动化脚本。
 
 ## 脚本列表
 
 | 名称 | 版本 | 描述 | 使用文档 | 安装地址 |
 |------|------|------|----------|----------|
-| B站推流码获取工具 | 1.14 | 获取B站第三方推流码和直播管理工具 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
-| 抖音直播助手 | 1.1.0 | 获取抖音直播推流信息并自动心跳保活 | [使用说明](./docs/douyin-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/douyin-live-helper.user.js) |
+| B站推流码获取工具 | 3.0.0 | 获取 B 站 RTMP/SRT 推流码，支持直播姬签名、标题/分区修改、pixelcn 像素风界面 | [使用说明](./docs/bilibili-live-helper.md) | [安装](https://raw.githubusercontent.com/xifan2333/userscripts/main/scripts/bilibili-live-helper.user.js) |
 
 ## 安装方法
 
 1. 安装 [脚本猫](https://docs.scriptcat.org/) 浏览器扩展
-2. 点击上表中的"安装地址"链接
+2. 点击上表中"安装地址"链接
 3. 在弹出的页面中点击"安装"按钮
 
 ## 贡献
 
 欢迎提交 Issue 和 Pull Request 来改进这些脚本。
+
+## 参考
+
+- [Rsplwe/bili-live-hime](https://github.com/Rsplwe/bili-live-hime)：B 站直播姬 appkey/sign 签名与接口参数
+- [SocialSisterYi/bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)：B 站接口字段说明
+- [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)：界面像素字体
+- [pixelcn](https://pixelcn.vercel.app)：界面像素风 CSS（Shadow DOM 内加载，不污染页面）
+- [Pixelarticons](https://pixelarticons.com)：界面像素图标（24×24 内联 SVG）
 
 ## 许可证
 
