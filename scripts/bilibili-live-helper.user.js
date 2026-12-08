@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.4
+// @version      3.3.5
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.4";
+  const FALLBACK_SCRIPT_VERSION = "3.3.5";
 
   function scriptVersion() {
     try {
@@ -2659,10 +2659,10 @@
   /* ---------- 二维码贪吃蛇边框 ---------- */
 
   // <snake-logic>
-  // 装饰性加载动画：一圈 29x29 的方形轨道（112 格）围着二维码，蛇头始终沿同一方向绕圈。
-  // 食物随机落在蛇头前方几格，蛇头到达即吃到、长一节，再随机出现下一个；快长满一圈时缩短重来。
-  // 它和验证进度、二维码有效期都没有关系。
-  const SNAKE = { cols: 29, cell: 8, tick: 110, startLen: 3, foodMin: 3, foodMax: 9 };
+  // 装饰性加载动画：一圈 29x29 的方形轨道（112 格）围着二维码，蛇头始终沿同一方向绕圈，每绕完一圈长一截。
+  // 每圈长多少，按 totalSeconds（与人脸验证轮询窗口一致）内刚好接近长满一圈来分配。
+  // 它只是装饰，和验证进度、二维码的真实有效期都没有关系。
+  const SNAKE = { cols: 29, cell: 8, tick: 110, startLen: 3, totalSeconds: 120 };
 
   // 轨道坐标，顺时针：上边 -> 右边 -> 下边 -> 左边
   const SNAKE_RING = (function () {
@@ -2675,33 +2675,20 @@
     return out;
   })();
   const SNAKE_N = SNAKE_RING.length;
-  // 蛇最长到这里，保证食物（蛇头前方最多 foodMax 格）永远不会落在蛇身上
-  const snakeMaxLen = SNAKE_N - SNAKE.foodMax - 1;
-
-  function snakeSpawnFood(st) {
-    const d = SNAKE.foodMin + Math.floor(Math.random() * (SNAKE.foodMax - SNAKE.foodMin + 1));
-    st.food = (st.head + d) % SNAKE_N;
-  }
+  const SNAKE_LAPS = Math.max(1, Math.floor((SNAKE.totalSeconds * 1000) / (SNAKE.tick * SNAKE_N)));
+  const SNAKE_GROW = Math.max(1, Math.ceil((SNAKE_N - SNAKE.startLen) / SNAKE_LAPS));
 
   function snakeNew() {
-    const st = { head: SNAKE.startLen - 1, len: SNAKE.startLen, food: 0, eaten: 0 };
-    snakeSpawnFood(st);
-    return st;
+    return { head: SNAKE.startLen - 1, len: SNAKE.startLen, steps: 0 };
   }
 
-  // 走一格；返回 move / ate / loop
+  // 走一格；每走完一整圈长 SNAKE_GROW 节，最长为满圈。返回 move / lap
   function snakeStep(st) {
     st.head = (st.head + 1) % SNAKE_N;
-    if (st.head !== st.food) return 'move';
-    st.len++;
-    st.eaten++;
-    if (st.len > snakeMaxLen) {
-      st.len = SNAKE.startLen;
-      snakeSpawnFood(st);
-      return 'loop';
-    }
-    snakeSpawnFood(st);
-    return 'ate';
+    st.steps++;
+    if (st.steps % SNAKE_N !== 0) return 'move';
+    st.len = Math.min(SNAKE_N, st.len + SNAKE_GROW);
+    return 'lap';
   }
   // </snake-logic>
 
@@ -2724,11 +2711,6 @@
     if (!visible) return;
     const waiting = frame.dataset.state === 'wait';
     ctx.fillStyle = snakeColor(frame);
-    // 食物：只在等待时显示，一个居中的小方点，轻微闪烁
-    if (waiting && sn.tick % 4 < 3) {
-      const [fx, fy] = SNAKE_RING[st.food];
-      ctx.fillRect(fx * c + 2, fy * c + 2, c - 4, c - 4);
-    }
     const len = sn.shown === null ? st.len : sn.shown;
     for (let i = len - 1; i >= 0; i--) {
       const [x, y] = SNAKE_RING[(((st.head - i) % SNAKE_N) + SNAKE_N) % SNAKE_N];
