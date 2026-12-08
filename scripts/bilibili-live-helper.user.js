@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.3
+// @version      3.3.4
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.3";
+  const FALLBACK_SCRIPT_VERSION = "3.3.4";
 
   function scriptVersion() {
     try {
@@ -778,8 +778,8 @@
     .blh-qr-frame {
       position: relative;
       box-sizing: border-box;
-      width: 264px;
-      height: 264px;
+      width: 232px;
+      height: 232px;
       margin: 8px auto;
       background: var(--muted);
       --snk: var(--primary);
@@ -791,15 +791,15 @@
       position: absolute;
       left: 0;
       top: 0;
-      width: 264px;
-      height: 264px;
+      width: 232px;
+      height: 232px;
       image-rendering: pixelated;
       pointer-events: none;
     }
     .blh-qr-frame .blh-qr-box {
       position: absolute;
-      left: 24px;
-      top: 24px;
+      left: 8px;
+      top: 8px;
       box-sizing: border-box;
       width: 216px;
       height: 216px;
@@ -2659,102 +2659,56 @@
   /* ---------- 二维码贪吃蛇边框 ---------- */
 
   // <snake-logic>
-  // 场地 33x33 格，中间 27x27 被二维码占住，只剩 3 格宽的外圈可走；每格 8px，由一块画布绘制，不画格子
-  const SNAKE = { cols: 33, cell: 8, band: 3, tick: 110, startLen: 4, maxLen: 14 };
+  // 装饰性加载动画：一圈 29x29 的方形轨道（112 格）围着二维码，蛇头始终沿同一方向绕圈。
+  // 食物随机落在蛇头前方几格，蛇头到达即吃到、长一节，再随机出现下一个；快长满一圈时缩短重来。
+  // 它和验证进度、二维码有效期都没有关系。
+  const SNAKE = { cols: 29, cell: 8, tick: 110, startLen: 3, foodMin: 3, foodMax: 9 };
 
-  const snakeKey = (x, y) => y * SNAKE.cols + x;
-  const snakeInField = (x, y) => x >= 0 && y >= 0 && x < SNAKE.cols && y < SNAKE.cols;
-  const snakeInQR = (x, y) =>
-    x >= SNAKE.band && x < SNAKE.cols - SNAKE.band && y >= SNAKE.band && y < SNAKE.cols - SNAKE.band;
+  // 轨道坐标，顺时针：上边 -> 右边 -> 下边 -> 左边
+  const SNAKE_RING = (function () {
+    const last = SNAKE.cols - 1;
+    const out = [];
+    for (let c = 0; c <= last; c++) out.push([c, 0]);
+    for (let r = 1; r <= last; r++) out.push([last, r]);
+    for (let c = last - 1; c >= 0; c--) out.push([c, last]);
+    for (let r = last - 1; r >= 1; r--) out.push([0, r]);
+    return out;
+  })();
+  const SNAKE_N = SNAKE_RING.length;
+  // 蛇最长到这里，保证食物（蛇头前方最多 foodMax 格）永远不会落在蛇身上
+  const snakeMaxLen = SNAKE_N - SNAKE.foodMax - 1;
 
-  // 食物：随机放在空位上，尽量离蛇头远一点，让蛇有路可走
   function snakeSpawnFood(st) {
-    const taken = new Set(st.body.map(([x, y]) => snakeKey(x, y)));
-    const head = st.body[0];
-    const all = [];
-    const far = [];
-    for (let y = 0; y < SNAKE.cols; y++) {
-      for (let x = 0; x < SNAKE.cols; x++) {
-        if (snakeInQR(x, y) || taken.has(snakeKey(x, y))) continue;
-        all.push([x, y]);
-        if (Math.abs(x - head[0]) + Math.abs(y - head[1]) >= 6) far.push([x, y]);
-      }
-    }
-    const pool = far.length ? far : all;
-    st.food = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
+    const d = SNAKE.foodMin + Math.floor(Math.random() * (SNAKE.foodMax - SNAKE.foodMin + 1));
+    st.food = (st.head + d) % SNAKE_N;
   }
 
   function snakeNew() {
-    const body = [];
-    for (let i = 0; i < SNAKE.startLen; i++) body.push([SNAKE.startLen - 1 - i, 1]);
-    const st = { body, len: SNAKE.startLen, food: null, eaten: 0 };
+    const st = { head: SNAKE.startLen - 1, len: SNAKE.startLen, food: 0, eaten: 0 };
     snakeSpawnFood(st);
     return st;
   }
 
-  // 走一步：用广度优先搜索找到食物的最短路径（同样长时随机选），绕开自己和二维码；无路可走则重开
-  // 返回 "move" | "ate" | "reset"
+  // 走一格；返回 move / ate / loop
   function snakeStep(st) {
-    const head = st.body[0];
-    const tailMoves = st.body.length >= st.len;
-    const blocked = new Set((tailMoves ? st.body.slice(0, -1) : st.body).map(([x, y]) => snakeKey(x, y)));
-    const free = (x, y) => snakeInField(x, y) && !snakeInQR(x, y) && !blocked.has(snakeKey(x, y));
-    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-    let next = null;
-
-    if (st.food) {
-      const [fx, fy] = st.food;
-      const prev = new Map([[snakeKey(head[0], head[1]), null]]);
-      const queue = [head];
-      for (let qi = 0; qi < queue.length && !next; qi++) {
-        const [cx, cy] = queue[qi];
-        const order = dirs.slice().sort(() => Math.random() - 0.5);
-        for (const [dx, dy] of order) {
-          const nx = cx + dx;
-          const ny = cy + dy;
-          const k = snakeKey(nx, ny);
-          if (!free(nx, ny) || prev.has(k)) continue;
-          prev.set(k, [cx, cy]);
-          if (nx === fx && ny === fy) {
-            let cur = [nx, ny];
-            for (;;) {
-              const p = prev.get(snakeKey(cur[0], cur[1]));
-              if (p[0] === head[0] && p[1] === head[1]) break;
-              cur = p;
-            }
-            next = cur;
-            break;
-          }
-          queue.push([nx, ny]);
-        }
-      }
-    }
-
-    if (!next) {
-      const options = dirs.map(([dx, dy]) => [head[0] + dx, head[1] + dy]).filter(([x, y]) => free(x, y));
-      if (!options.length) {
-        Object.assign(st, snakeNew());
-        return 'reset';
-      }
-      next = options[Math.floor(Math.random() * options.length)];
-    }
-
-    st.body.unshift(next);
-    const ate = Boolean(st.food) && next[0] === st.food[0] && next[1] === st.food[1];
-    if (ate) {
-      st.len = Math.min(SNAKE.maxLen, st.len + 1);
-      st.eaten++;
+    st.head = (st.head + 1) % SNAKE_N;
+    if (st.head !== st.food) return 'move';
+    st.len++;
+    st.eaten++;
+    if (st.len > snakeMaxLen) {
+      st.len = SNAKE.startLen;
       snakeSpawnFood(st);
+      return 'loop';
     }
-    while (st.body.length > st.len) st.body.pop();
-    return ate ? 'ate' : 'move';
+    snakeSpawnFood(st);
+    return 'ate';
   }
   // </snake-logic>
 
   const prefersReducedMotion = () =>
     Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-  let snakeState = null; // { frame, ctx, st, timer, tick }
+  let snakeState = null; // { frame, ctx, st, timer, tick, shown }
 
   // 颜色取自边框上的 --snk：等待用主题粉色，通过绿色，失败红色，超时灰色
   function snakeColor(frame) {
@@ -2768,15 +2722,18 @@
     const c = SNAKE.cell;
     ctx.clearRect(0, 0, SNAKE.cols * c, SNAKE.cols * c);
     if (!visible) return;
+    const waiting = frame.dataset.state === 'wait';
     ctx.fillStyle = snakeColor(frame);
     // 食物：只在等待时显示，一个居中的小方点，轻微闪烁
-    if (st.food && frame.dataset.state === 'wait' && sn.tick % 4 < 3) {
-      ctx.globalAlpha = 1;
-      ctx.fillRect(st.food[0] * c + 2, st.food[1] * c + 2, c - 4, c - 4);
+    if (waiting && sn.tick % 4 < 3) {
+      const [fx, fy] = SNAKE_RING[st.food];
+      ctx.fillRect(fx * c + 2, fy * c + 2, c - 4, c - 4);
     }
-    for (let i = st.body.length - 1; i >= 0; i--) {
-      ctx.globalAlpha = i === 0 ? 1 : 0.7;
-      ctx.fillRect(st.body[i][0] * c, st.body[i][1] * c, c, c);
+    const len = sn.shown === null ? st.len : sn.shown;
+    for (let i = len - 1; i >= 0; i--) {
+      const [x, y] = SNAKE_RING[(((st.head - i) % SNAKE_N) + SNAKE_N) % SNAKE_N];
+      ctx.globalAlpha = waiting && i > 0 ? 0.7 : 1;
+      ctx.fillRect(x * c, y * c, c, c);
     }
     ctx.globalAlpha = 1;
   }
@@ -2791,7 +2748,7 @@
     const px = SNAKE.cols * SNAKE.cell;
     const canvas = el('canvas', { class: 'blh-snk-canvas', width: px, height: px });
     frame.insertBefore(canvas, frame.firstChild);
-    const sn = { frame, ctx: canvas.getContext('2d'), st: snakeNew(), timer: null, tick: 0 };
+    const sn = { frame, ctx: canvas.getContext('2d'), st: snakeNew(), timer: null, tick: 0, shown: null };
     snakeState = sn;
     snakeDraw();
     if (prefersReducedMotion()) return;
@@ -2802,7 +2759,7 @@
     }, SNAKE.tick);
   }
 
-  // 结束状态：蛇停住并换色；通过和失败闪两下，超时直接停住
+  // 结束状态：通过时蛇长满整圈并变绿；失败闪两下；超时停住（颜色由 data-state 决定）
   function snakeSetState(state) {
     const sn = snakeState;
     if (!sn) return;
@@ -2810,7 +2767,22 @@
       clearInterval(sn.timer);
       sn.timer = null;
     }
-    if (state === 'timeout' || prefersReducedMotion()) {
+    const reduce = prefersReducedMotion();
+    if (state === 'ok') {
+      sn.shown = reduce ? SNAKE_N : sn.st.len;
+      snakeDraw(true);
+      if (reduce) return;
+      sn.timer = setInterval(() => {
+        sn.shown = Math.min(SNAKE_N, sn.shown + 8);
+        snakeDraw(true);
+        if (sn.shown >= SNAKE_N) {
+          clearInterval(sn.timer);
+          sn.timer = null;
+        }
+      }, 30);
+      return;
+    }
+    if (state === 'timeout' || reduce) {
       snakeDraw(true);
       return;
     }
