@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站推流码获取工具
 // @namespace    https://github.com/smathsp
-// @version      3.3.5
+// @version      3.3.6
 // @description  获取 B 站第三方推流码（RTMP/SRT），支持直播姬 APP 签名、标题/分区修改、房间状态、pixelcn 像素风界面
 // @author       xifan
 // @license      GPL-3.0
@@ -95,7 +95,7 @@
   const FONT_MONO_URL =
     "https://cdn.jsdelivr.net/npm/@fontsource/fusion-pixel-12px-monospaced-sc@5.3.1/files/fusion-pixel-12px-monospaced-sc-latin-400-normal.woff2";
 
-  const FALLBACK_SCRIPT_VERSION = "3.3.5";
+  const FALLBACK_SCRIPT_VERSION = "3.3.6";
 
   function scriptVersion() {
     try {
@@ -530,6 +530,12 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .blh-status-online {
+      flex: 0 0 auto;
+      font-family: var(--blh-mono);
+      color: var(--foreground);
+      white-space: nowrap;
+    }
     .blh-status .blh-icon-btn { width: 22px; height: 22px; color: var(--foreground); }
     .blh-status .blh-icon-btn:hover { border-color: var(--foreground); }
 
@@ -734,7 +740,7 @@
     .blh-qr-count { font-size: 12px; color: var(--muted-foreground); margin-bottom: 8px; font-family: var(--blh-mono); }
 
     /* ---------- 观众 / 弹幕 ---------- */
-    .blh-aud-section { margin-bottom: 10px; }
+    .blh-aud-section { margin-bottom: 8px; }
     .blh-aud-section:last-child { margin-bottom: 0; }
     .blh-aud-head {
       display: flex;
@@ -745,14 +751,7 @@
       font-size: 12px;
       color: var(--muted-foreground);
     }
-    .blh-aud-list, .blh-dm-list { overflow-y: auto; padding: 4px 6px; font-size: 12px; line-height: 1.7; }
-    .blh-aud-list { max-height: 150px; min-height: 40px; }
-    .blh-dm-list { height: 200px; }
-    .blh-aud-item { display: flex; gap: 6px; align-items: baseline; }
-    .blh-aud-rank { flex: 0 0 22px; color: var(--muted-foreground); font-family: var(--blh-mono); }
-    .blh-aud-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .blh-aud-score { color: var(--muted-foreground); font-family: var(--blh-mono); }
-    .blh-aud-empty { color: var(--muted-foreground); }
+    .blh-dm-list { overflow-y: auto; padding: 4px 6px; font-size: 12px; line-height: 1.7; height: 290px; }
     .blh-dm-line { word-break: break-all; }
     .blh-dm-name { color: var(--primary); }
     .blh-dm-line.sys { color: var(--muted-foreground); }
@@ -1064,6 +1063,7 @@
     const statusBar = el("div", { class: "blh-status pixel-sunken" }, [
       el("span", { class: "blh-badge", id: "blh-live-badge", text: "STANDBY" }),
       el("span", { class: "blh-status-text", id: "blh-status-text", text: "未获取房间信息" }),
+      el("span", { class: "blh-status-online", id: "blh-status-online", hidden: true }),
       el("button", {
         class: "blh-icon-btn",
         type: "button",
@@ -1401,7 +1401,7 @@
   }
 
   /* ========================================================================
-   * 在线观众（高能榜）/ 实时弹幕（WebSocket）
+   * 在线人数 / 实时弹幕（WebSocket）
    * ===================================================================== */
 
   const LIVE_WEB_HEADERS = {
@@ -1457,23 +1457,6 @@
   function createAudienceTab() {
     const tab = el("div", { id: "blh-tab-audience", hidden: true });
 
-    const refreshBtn = el("button", {
-      class: "blh-btn sm tone-secondary pixel-raised pixel-tone-secondary",
-      type: "button",
-      title: "刷新在线观众",
-      html: icon("reload", 12),
-      onclick: () => refreshOnlineRank(),
-    });
-    tab.appendChild(
-      el("div", { class: "blh-aud-section" }, [
-        el("div", { class: "blh-aud-head" }, [
-          el("span", { id: "blh-aud-title", text: "在线观众" }),
-          refreshBtn,
-        ]),
-        el("div", { class: "blh-aud-list pixel-sunken", id: "blh-aud-list", text: "点击右上角刷新" }),
-      ])
-    );
-
     const dmBtn = el("button", {
       class: "blh-btn sm tone-primary pixel-raised pixel-tone-primary",
       type: "button",
@@ -1513,7 +1496,7 @@
       id: "blh-reply-input",
       type: "text",
       maxLength: 40,
-      placeholder: "发弹幕（点上方弹幕可回复）",
+      placeholder: "发弹幕",
       onkeydown: (event) => {
         event.stopPropagation();
         if (event.key === "Enter" && !event.isComposing) {
@@ -1602,7 +1585,7 @@
   }
 
   function startAudienceAutoRefresh() {
-    refreshOnlineRank();
+    refreshOnlineCount();
     if (audienceTimer) clearInterval(audienceTimer);
     audienceTimer = setInterval(() => {
       const visible = $("#blh-tab-audience") && !$("#blh-tab-audience").hidden && panelEl && !panelEl.hidden;
@@ -1611,117 +1594,74 @@
         audienceTimer = null;
         return;
       }
-      refreshOnlineRank();
+      refreshOnlineCount();
     }, 30000);
   }
 
-  // 在线观众接口 getOnlineGoldRank：按 pageSize=50 翻页，直到凑够 onlineNum 或没有更多数据
-  async function fetchOnlineGoldRank(ruid, targetRoomId) {
-    const pageSize = 50;
-    const maxPages = 10; // 实测接口最多返回约 450 人（9 页），第 10 页起为空
-    const seen = new Map();
-    let onlineNum = null;
-    for (let page = 1; page <= maxPages; page++) {
-      const query = new URLSearchParams({ ruid, roomId: targetRoomId, page, pageSize }).toString();
-      const res = await biliApi(`${API.ONLINE_GOLD_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
-      if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
-      const data = res.data || {};
-      if (page === 1 && typeof data.onlineNum === "number") onlineNum = data.onlineNum;
-      const items = data.OnlineRankItem || [];
-      items.forEach((item) => {
-        if (item && item.uid && !seen.has(item.uid)) seen.set(item.uid, item);
-      });
-      if (items.length < pageSize) break;
-      if (onlineNum !== null && seen.size >= onlineNum) break;
+  function setOnlineCountText(count) {
+    const elOnline = $("#blh-status-online");
+    if (!elOnline) return;
+    if (typeof count === "number") {
+      elOnline.textContent = `${count}人`;
+      elOnline.hidden = false;
+    } else {
+      elOnline.textContent = "";
+      elOnline.hidden = true;
     }
-    return { onlineNum, items: Array.from(seen.values()) };
   }
 
-  function renderAudienceList(list, items) {
-    list.innerHTML = "";
-    if (!items.length) {
-      list.appendChild(el("div", { class: "blh-aud-empty", text: "暂无在线观众（未开播或榜单为空）" }));
-      return;
-    }
-    items.forEach((item, index) => {
-      list.appendChild(
-        el("div", { class: "blh-aud-item" }, [
-          el("span", { class: "blh-aud-rank", text: String(item.userRank ?? index + 1) }),
-          el("span", { class: "blh-aud-name", text: item.name || "", title: `UID ${item.uid}` }),
-          el("span", { class: "blh-aud-score", text: item.score !== undefined ? String(item.score) : "" }),
-        ])
-      );
-    });
-  }
-
-  async function refreshOnlineRank() {
-    const list = $("#blh-aud-list");
-    const title = $("#blh-aud-title");
-    if (!list || !title) return;
-    const target = currentRoomTarget();
-    if (!target) {
-      list.textContent = "请先在「推流控制台」填写房间 ID";
-      return;
-    }
+  // 只取在线人数：getOnlineGoldRank 单页 1 条即可，失败时回退 queryContributionRank
+  async function refreshOnlineCount(ruid, realRoomId) {
     try {
-      const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
-      const data = info?.data;
-      if (!data?.uid) throw new Error(info?.message || "无法获取房间信息");
-      const { onlineNum, items } = await fetchOnlineGoldRank(data.uid, data.room_id);
-      const total = onlineNum ?? items.length;
-      const partial = onlineNum !== null && items.length < onlineNum ? "，接口仅返回榜单前列" : "";
-      title.textContent = `在线观众 ${total}（列表 ${items.length} 位${partial} · 人气 ${data.online ?? "-"}）`;
-      renderAudienceList(list, items);
-    } catch (error) {
-      LOG.warn("[BiliLive] getOnlineGoldRank 失败，回退 queryContributionRank:", error);
-      await refreshOnlineRankLegacy();
-    }
-  }
-
-  async function refreshOnlineRankLegacy() {
-    const list = $("#blh-aud-list");
-    const title = $("#blh-aud-title");
-    if (!list || !title) return;
-    const target = currentRoomTarget();
-    if (!target) {
-      list.textContent = "请先在「推流控制台」填写房间 ID";
-      return;
-    }
-    try {
-      const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
-      const data = info?.data;
-      if (!data?.uid) throw new Error(info?.message || "无法获取房间信息");
-      const query = await encWbi({
-        ruid: data.uid,
-        room_id: data.room_id,
-        page: 1,
-        page_size: 50,
-        type: "online_rank",
-        switch: "contribution_rank",
-        platform: "web",
-        web_location: "444.8",
-      });
-      const res = await biliApi(`${API.ONLINE_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
-      if (res.code !== 0) throw new Error(`${res.message || "请求失败"} (${res.code})`);
-      const items = res.data?.item || [];
-      title.textContent = `在线观众 ${res.data?.count ?? items.length}（列表 ${items.length} 位 · 人气 ${data.online ?? "-"}）`;
-      list.innerHTML = "";
-      if (!items.length) {
-        list.appendChild(el("div", { class: "blh-aud-empty", text: "暂无在线观众（未开播或榜单为空）" }));
-        return;
+      let uid = ruid;
+      let rid = realRoomId;
+      if (!uid || !rid) {
+        const target = currentRoomTarget();
+        if (!target) {
+          setOnlineCountText(null);
+          return;
+        }
+        const info = await biliApi(`${API.ROOM_INFO}${encodeURIComponent(target)}`);
+        const data = info?.data;
+        if (!data?.uid || data.live_status !== 1) {
+          setOnlineCountText(null);
+          return;
+        }
+        uid = data.uid;
+        rid = data.room_id;
       }
-      items.forEach((item) => {
-        list.appendChild(
-          el("div", { class: "blh-aud-item" }, [
-            el("span", { class: "blh-aud-rank", text: String(item.rank ?? "") }),
-            el("span", { class: "blh-aud-name", text: item.name || "", title: `UID ${item.uid}` }),
-            el("span", { class: "blh-aud-score", text: item.score !== undefined ? String(item.score) : "" }),
-          ])
-        );
-      });
+      try {
+        const query = new URLSearchParams({
+          ruid: uid,
+          roomId: rid,
+          page: 1,
+          pageSize: 1,
+        }).toString();
+        const res = await biliApi(`${API.ONLINE_GOLD_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
+        if (res.code !== 0 || typeof res.data?.onlineNum !== "number") {
+          throw new Error(`${res.message || "请求失败"} (${res.code})`);
+        }
+        setOnlineCountText(res.data.onlineNum);
+      } catch (error) {
+        LOG.warn("[BiliLive] getOnlineGoldRank 失败，回退 queryContributionRank:", error);
+        const query = await encWbi({
+          ruid: uid,
+          room_id: rid,
+          page: 1,
+          page_size: 1,
+          type: "online_rank",
+          switch: "contribution_rank",
+          platform: "web",
+          web_location: "444.8",
+        });
+        const res = await biliApi(`${API.ONLINE_RANK}?${query}`, { headers: LIVE_WEB_HEADERS });
+        if (res.code !== 0 || typeof res.data?.count !== "number") {
+          throw new Error(`${res.message || "请求失败"} (${res.code})`);
+        }
+        setOnlineCountText(res.data.count);
+      }
     } catch (error) {
-      LOG.warn("[BiliLive] 在线观众获取失败:", error);
-      list.textContent = `获取失败：${error.message || error}`;
+      LOG.warn("[BiliLive] 在线人数获取失败:", error);
     }
   }
 
@@ -1898,10 +1838,7 @@
           disconnectDanmaku();
         }
       } else if (op === 3) {
-        if (body.length >= 4) {
-          const popularity = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(0);
-          setDanmakuState(`已连接 · 人气 ${popularity}`, true);
-        }
+        /* 心跳回复：不再展示人气值 */
       } else if (op === 5) {
         if (ver === 2) {
           await handleDanmakuBuffer(await inflateZlib(body));
@@ -1933,6 +1870,9 @@
       if (text) appendDanmaku(name || "", String(text), "", { uid: senderUid, dmid });
     } else if (cmd === "SEND_GIFT" && msg.data) {
       appendDanmaku(msg.data.uname || "", `赠送 ${msg.data.giftName || "礼物"} x${msg.data.num || 1}`, "gift");
+    } else if (cmd === "ONLINE_RANK_COUNT" && msg.data) {
+      const count = msg.data.online_count ?? msg.data.count;
+      if (typeof count === "number") setOnlineCountText(count);
     }
   }
 
@@ -2178,18 +2118,22 @@
     }
   }
 
-  function updateStatusBar(data, fallbackId) {
+  function updateStatusBar(data) {
     const badge = $("#blh-live-badge");
     const text = $("#blh-status-text");
     if (!badge || !text) return;
     const onAir = data.live_status === 1;
     badge.textContent = onAir ? "ON AIR" : "STANDBY";
     badge.classList.toggle("blh-onair", onAir);
-    const areaName = data.area_name ? ` · ${data.area_name}` : "";
-    const online = data.online ?? "-";
-    text.textContent = `房间 ${data.room_id ?? fallbackId}${areaName} · 人气 ${online}`;
-    text.title = text.textContent;
+    const titleText = data.title || "未设置标题";
+    text.textContent = titleText;
+    text.title = titleText;
     if (fabDotEl) fabDotEl.classList.toggle("blh-on", onAir || isLiveStarted);
+    if (onAir && data.uid && data.room_id) {
+      refreshOnlineCount(data.uid, data.room_id);
+    } else {
+      setOnlineCountText(null);
+    }
   }
 
   async function checkActualLiveStatus() {
@@ -3004,6 +2948,11 @@
         GM_setValue(STORAGE_KEYS.STREAM_INFO, streamInfo);
       }
       GM_setValue(STORAGE_KEYS.LAST_TITLE, title);
+      const statusText = $("#blh-status-text");
+      if (statusText) {
+        statusText.textContent = title;
+        statusText.title = title;
+      }
       showMessage("直播标题已更新");
     } else {
       showMessage("修改标题失败，请检查登录状态与权限", true);
